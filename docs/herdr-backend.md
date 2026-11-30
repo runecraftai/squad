@@ -272,7 +272,7 @@ That fallback is never silent: `EVENT_CAP_FAIL_MAX` consecutive reader failures 
 A verified recovery says RECOVERED and clears the record: a reader wait that returns a working result after a passed capability re-probe.
 A re-probe that passes while degraded only re-arms the reader; if the reader then fails again, the backoff keeps widening rather than resetting.
 A degradation that ends because the path no longer applies (the push-capable window set disappeared, or the backend:session key changed) says CLOSED with that reason and clears the record.
-Only a path whose capability probe has passed for its backend:session key can be reported degraded; a probe that never passed for that key stays silent and poll-only, memoized until the key changes.
+Only a path whose capability probe has passed for its backend:session key can be reported degraded; a probe that never passed for that key stays silent and poll-only, and is retried on the same bounded backoff (no probe inside the window) until it passes or the key changes.
 A failed probe on a confirmed path counts toward the same threshold as a reader failure.
 A new sentry clears any record it inherited at startup (`bin/sq-supervision-lib.sh` owns the record contract, `bin/sq-sentry.sh` the retry).
 This supersedes the earlier fail-closed latch that disabled the fast path after consecutive failures with no record.

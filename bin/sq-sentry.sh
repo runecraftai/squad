@@ -231,7 +231,9 @@ PAUSE_MAX_SECS=${SQUAD_PAUSE_MAX_SECS:-3600}  # one age-out escalation per decla
 # surfaces, and the loop keeps retrying with bounded exponential backoff
 # (EVENT_CAP_RETRY_BASE_SECS doubling to EVENT_CAP_RETRY_MAX_SECS), re-enabling
 # and saying so as soon as a reader wait succeeds again. A failed capability
-# probe counts toward the same threshold as a reader failure.
+# probe on a path that has passed before counts toward the same threshold as a
+# reader failure. A probe that has never passed for its backend:session key stays
+# silent and is retried on the same bounded backoff, so it never latches off.
 EVENT_CAP_FAIL_MAX=${SQUAD_EVENT_CAP_FAIL_MAX:-3}
 EVENT_CAP_RETRY_BASE_SECS=${SQUAD_EVENT_CAP_RETRY_BASE_SECS:-60}
 EVENT_CAP_RETRY_MAX_SECS=${SQUAD_EVENT_CAP_RETRY_MAX_SECS:-900}
@@ -240,8 +242,8 @@ case "$EVENT_CAP_RETRY_MAX_SECS" in ''|*[!0-9]*|0) EVENT_CAP_RETRY_MAX_SECS=900 
 [ "$EVENT_CAP_RETRY_MAX_SECS" -ge "$EVENT_CAP_RETRY_BASE_SECS" ] || EVENT_CAP_RETRY_MAX_SECS=$EVENT_CAP_RETRY_BASE_SECS
 # Per-process memo for the push-capability probe (fm_backend_events_capable runs
 # a ~220KB `herdr api schema` read, too heavy to repeat every poll). Keyed by
-# "<backend>:<session>"; re-probed only when that key changes, and on each
-# bounded retry while the path is degraded.
+# "<backend>:<session>"; re-probed only when that key changes, and otherwise only
+# on the bounded retry backoff (_event_cap_retry_at) until a probe passes.
 _event_cap_key=""
 _event_cap_ok=0
 _event_cap_confirmed=0    # 1 once a capability probe passed for the current key
@@ -1404,20 +1406,16 @@ event_wait_or_sleep() {
     _event_cap_fails=0
   fi
 
-  # A key whose probe never passed stays a silent poll-only memo (2): it is
-  # not reported, and it is not re-read until the key changes.
-  if [ "$_event_cap_ok" = 2 ]; then
-    sleep "$POLL"
-    return
-  fi
-
   if [ "$_event_cap_ok" != 1 ]; then
     now=$(date +%s)
-    if [ "$_event_cap_degraded" = 1 ] && [ "$now" -lt "$_event_cap_retry_at" ]; then
-      # Inside the backoff window: keep the record fresh (a live sentry still
-      # owns this degradation) and take the ordinary poll.
-      fm_event_path_record_write "$STATE" "$first_backend" "$_event_cap_fails" \
-        "$_event_cap_reason" "$_event_cap_since"
+    if [ "$now" -lt "$_event_cap_retry_at" ]; then
+      # Inside the backoff window: a degraded path keeps its record fresh (a live
+      # sentry still owns it); a never-passed probe waits silently. Either way
+      # take the ordinary poll, with no probe read.
+      if [ "$_event_cap_degraded" = 1 ]; then
+        fm_event_path_record_write "$STATE" "$first_backend" "$_event_cap_fails" \
+          "$_event_cap_reason" "$_event_cap_since"
+      fi
       sleep "$POLL"
       return
     fi
@@ -1425,7 +1423,14 @@ event_wait_or_sleep() {
       _event_cap_ok=1
       _event_cap_confirmed=1
     elif [ "$_event_cap_confirmed" != 1 ]; then
-      _event_cap_ok=2
+      if [ "$_event_cap_backoff" -gt 0 ]; then
+        _event_cap_backoff=$((_event_cap_backoff * 2))
+        [ "$_event_cap_backoff" -le "$EVENT_CAP_RETRY_MAX_SECS" ] || _event_cap_backoff=$EVENT_CAP_RETRY_MAX_SECS
+      else
+        _event_cap_backoff=$EVENT_CAP_RETRY_BASE_SECS
+      fi
+      _event_cap_ok=0
+      _event_cap_retry_at=$((now + _event_cap_backoff))
       sleep "$POLL"
       return
     else

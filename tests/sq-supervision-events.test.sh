@@ -336,21 +336,35 @@ reset_state
 record_live_sentry || fail "could not record a live sentry for the never-confirmed probe case"
 fm_write_meta "$STATE_DIR/tk8.meta" "window=default:wG:pQ" "backend=herdr" "kind=strike"
 EVENT_CAP_FAIL_MAX=2
-EVENT_CAP_RETRY_BASE_SECS=1
-EVENT_CAP_RETRY_MAX_SECS=1
+EVENT_CAP_RETRY_BASE_SECS=2
+EVENT_CAP_RETRY_MAX_SECS=2
+PROBE_OK=0
 PROBE_CALLS=0
 # shellcheck disable=SC2329 # Runtime overrides called by the isolated sentry.
-fm_backend_events_capable() { PROBE_CALLS=$((PROBE_CALLS + 1)); return 1; }
+fm_backend_events_capable() { PROBE_CALLS=$((PROBE_CALLS + 1)); [ "$PROBE_OK" = 1 ]; }
 # shellcheck disable=SC2329 # Runtime overrides called by the isolated sentry.
 fm_backend_wait_transition() { printf 'WT\n' >> "$TMP/wtcalls"; return 1; }
 : > "$TMP/wtcalls"
 : > "$TMP/ev.err"
-run_events "$TMP/ev.err" 3
-[ "$PROBE_CALLS" = 1 ] || fail "a probe that never passed must be memoized for its key, not re-read every cycle, got $PROBE_CALLS calls"
+event_wait_or_sleep 2>> "$TMP/ev.err"
+[ "$PROBE_CALLS" = 1 ] || fail "the first never-passed probe must run once, got $PROBE_CALLS"
 [ ! -e "$EVENT_RECORD" ] || fail "a backend that never had the capability must not publish a degradation record: $(cat "$EVENT_RECORD")"
-[ ! -s "$TMP/wtcalls" ] || fail "a probe that never passed must not reach the reader"
 [ -z "$(run_guard)" ] || fail "a backend that never had the capability must not raise a guard alarm"
-pass "event_wait_or_sleep: a probe that never passed stays silent poll-only and is memoized, never a standing alarm"
+event_wait_or_sleep 2>> "$TMP/ev.err"
+[ "$PROBE_CALLS" = 1 ] || fail "no probe may run inside the backoff window, got $PROBE_CALLS"
+command sleep 2.2
+event_wait_or_sleep 2>> "$TMP/ev.err"
+[ "$PROBE_CALLS" = 2 ] || fail "a never-passed probe must be retried after the backoff window, got $PROBE_CALLS"
+[ ! -e "$EVENT_RECORD" ] || fail "a retry that still fails must stay silent: $(cat "$EVENT_RECORD")"
+[ -z "$(run_guard)" ] || fail "a retry that still fails must not raise a guard alarm"
+[ ! -s "$TMP/wtcalls" ] || fail "a probe that never passed must not reach the reader"
+PROBE_OK=1
+command sleep 2.2
+event_wait_or_sleep 2>> "$TMP/ev.err"
+[ "$PROBE_CALLS" = 3 ] || fail "the backoff must keep retrying until the probe passes, got $PROBE_CALLS"
+[ -s "$TMP/wtcalls" ] || fail "a probe that finally passes must hand the path to the reader"
+[ ! -e "$EVENT_RECORD" ] || fail "a probe that heals must not leave a degradation record"
+pass "event_wait_or_sleep: a never-passed probe stays silent, is retried on the bounded backoff (no probe inside the window), and heals into the reader"
 
 reset_state
 record_live_sentry || fail "could not record a live sentry for the confirmed probe case"
