@@ -70,7 +70,7 @@ fm_backend_tmux_container_ensure() {
   if [ -n "${TMUX:-}" ]; then
     tmux display-message -p '#S'
   else
-    tmux has-session -t Squad 2>/dev/null || tmux new-session -d -s Squad
+    tmux has-session -t Squad 2>/dev/null || tmux new-session -d -s Squad 3>&-
     printf 'Squad'
   fi
 }
