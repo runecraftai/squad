@@ -788,7 +788,7 @@ spawn_backend_preflight_exit() {
 # record. Called last in the EXIT trap, after every cleanup warning, because it
 # consumes the captured stderr.
 spawn_backend_refusal_settle() {  # <exit-status>
-  local status=$1 log reason line armed
+  local status=$1 log reason line armed selected owner
   armed=$SPAWN_BACKEND_CAPTURE_ARMED
   SPAWN_BACKEND_CAPTURE_ARMED=0
   spawn_backend_refusal_capture_close
@@ -808,13 +808,20 @@ spawn_backend_refusal_settle() {  # <exit-status>
   # never the backend refusing it.
   [ "$status" -lt 128 ] || armed=0
   # Only a failure INSIDE a capture window is a backend refusal: everything
-  # between the windows belongs to the task's own setup. A spawn that is not the
-  # base's own configured backend (a per-task or environment override) says
-  # nothing about the configured backend, so the refusal record names only what
-  # config/backend selects.
+  # between the windows belongs to the task's own setup. The refusal record names
+  # the backend the base genuinely selects; with nothing selected, the resolved
+  # default is the selection, unless a per-task --backend chose the spawn.
+  selected=$(fm_backend_selected)
+  if [ -n "$selected" ]; then
+    owner=$selected
+  elif [ "${BACKEND_SET:-0}" -eq 0 ]; then
+    owner=${BACKEND:-}
+  else
+    owner=
+  fi
   if [ "$armed" != 1 ] \
      || [ -z "${BACKEND:-}" ] \
-     || [ "$BACKEND" != "$(fm_backend_base_configured)" ]; then
+     || [ "$BACKEND" != "$owner" ]; then
     [ -z "$log" ] || rm -f "$log"
     return 0
   fi
@@ -845,15 +852,18 @@ spawn_backend_refusal_settle() {  # <exit-status>
 
 # spawn_backend_refusal_guard: a refused configured backend stays refused until
 # it succeeds or the configuration stops selecting it, so nothing can quietly
-# take its place. A record naming a backend the base no longer configures is
-# stale and clears here.
+# take its place. Only a change of config/backend itself ends the refusal, and
+# only when the new value no longer names the recorded backend; an environment
+# or per-task override never does, and the clearing change is announced.
 spawn_backend_refusal_guard() {
-  local recorded reason next configured
+  local recorded reason next configured stamped
   recorded=$(fm_backend_refusal_field backend)
   [ -n "$recorded" ] || return 0
   configured=$(fm_backend_base_configured)
-  if [ "$configured" != "$recorded" ]; then
+  stamped=$(fm_backend_refusal_field configured)
+  if [ "$configured" != "$stamped" ] && [ "$configured" != "$recorded" ]; then
     fm_backend_refusal_clear
+    echo "NOTICE: cleared the $recorded refusal: config/backend changed from '${stamped:-unset}' to '${configured:-unset}', which no longer selects $recorded" >&2
     return 0
   fi
   [ "$BACKEND" != "$recorded" ] || return 0
@@ -881,7 +891,7 @@ fi
 # A per-task override is measured against what this base explicitly configured,
 # never against the runtime-resolved default: an absent configuration has
 # nothing to diverge from.
-BACKEND_CONFIGURED=$(fm_backend_base_configured)
+BACKEND_CONFIGURED=$(fm_backend_selected)
 BACKEND_DIVERGED_FROM=
 if [ -n "$BACKEND_CONFIGURED" ] && [ "$BACKEND" != "$BACKEND_CONFIGURED" ]; then
   BACKEND_DIVERGED_FROM=$BACKEND_CONFIGURED

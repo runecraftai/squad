@@ -1608,7 +1608,7 @@ fm_backend_tuios_same_label_window() {  # <session> <task-label> -> opaque id, o
 
 fm_backend_tuios_create_task() {  # <session> <task-label> <cwd> -> opaque window ID and workspace
   (
-  local session=$1 label=$2 cwd=$3 windows id workspace lockfile lock_fd lockroot
+  local session=$1 label=$2 cwd=$3 windows id workspace lockfile lock_fd lockroot rc
   lockroot=${XDG_RUNTIME_DIR:-$SQUAD_BACKEND_CONFIG_DIR}
   # Keep a stable file separate from the legacy lock directory: flock releases
   # ownership on process exit, and this path must never be unlinked while waiters
@@ -1620,7 +1620,7 @@ fm_backend_tuios_create_task() {  # <session> <task-label> <cwd> -> opaque windo
   # The lock IS this session's allocation queue: the head of the queue is the
   # only process polling for a free workspace, so its wait must also bound how
   # long a later dispatch waits to take its turn.
-  flock -x -w "$(( $(fm_backend_tuios_workspace_wait_secs) + 30 ))" "$lock_fd" || { echo 'error: timed out waiting for TUIOS workspace allocation' >&2; return 1; }
+  flock -x -w "$(( $(fm_backend_tuios_workspace_wait_secs) + 30 ))" "$lock_fd" || { echo "error: TUIOS workspace allocation for session '$session' is busy behind another dispatch; this is contention, not a backend refusal, so nothing is recorded - retry the dispatch" >&2; return 3; }
   windows=$(fm_backend_tuios_list_windows_json "$session") || { echo "error: cannot read TUIOS window inventory for '$session'" >&2; return 1; }
   if printf '%s' "$windows" | jq -e --arg label "$label" "$SQUAD_BACKEND_TUIOS_JQ_LIB"'
     [.windows[] | select((tlabels | index($label)) != null)] | length > 0
@@ -1635,8 +1635,9 @@ fm_backend_tuios_create_task() {  # <session> <task-label> <cwd> -> opaque windo
     return 1
   }
   id=$("$(fm_backend_tuios_bin)" new-window "$label" --session "$session" --cwd "$cwd" --workspace "$workspace" --no-focus --print-id 2>/dev/null) || {
+    rc=$?
     fm_backend_tuios_unname_workspace_if_empty "$session" "$workspace" "$label" >/dev/null 2>&1 || true
-    return 1
+    return "$rc"
   }
   case "$id" in ''|*[!A-Za-z0-9._@%-]*)
     echo 'error: TUIOS returned malformed opaque window id' >&2

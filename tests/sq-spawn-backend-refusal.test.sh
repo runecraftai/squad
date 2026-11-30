@@ -635,11 +635,11 @@ test_refusal_clears_when_config_no_longer_selects_the_backend() {
   pass 'a refusal record clears when config/backend is removed or blank'
 }
 
-# Clause (b), interrupt in flight: an operator Ctrl-C delivered to the foreground
-# group while the daemon's create call is running is the operator stopping the
-# dispatch, not the backend refusing it. It must leave no record and no capture
-# file. This guards the realistic group interrupt; it is not a discriminating
-# test of the handler-level status carry, which a child-only signal cannot reach.
+# Clause (b), interrupt in flight: the operator's interrupt reaches the daemon's
+# create call alone - the dispatch around it is not interrupted, so no trap runs
+# in the parent. The create call's own signal death must still be classified as
+# the operator stopping the dispatch, not the backend refusing it: no record, no
+# capture file, and no task record.
 test_interrupt_during_create_call_records_no_refusal() {
   local rec id pid status leftovers
   id=backend-interrupted-create
@@ -656,7 +656,7 @@ test_interrupt_during_create_call_records_no_refusal() {
     sleep 0.1
   done
   [ -s "$CASE_DIR/create.pid" ] || fail 'the dispatch must reach the daemon create call before it is interrupted'
-  kill -INT -- "-$pid"
+  kill -INT "$(cat "$CASE_DIR/create.pid")"
   status=0
   wait "$pid" || status=$?
   [ "$status" -ne 0 ] || fail 'an interrupted create call must not succeed'
@@ -664,7 +664,62 @@ test_interrupt_during_create_call_records_no_refusal() {
   assert_absent "$HOME_DIR/state/$id.meta" 'an interrupted create call must publish no task record'
   leftovers=("$CASE_DIR"/tmp/sq-spawn-backend.*)
   [ ! -e "${leftovers[0]}" ] || fail 'an interrupted create call must not leave a capture file behind'
-  pass 'an interrupt during the daemon create call records no backend refusal'
+  pass 'an interrupt delivered to the daemon create call records no backend refusal'
+}
+
+# Clause (b), one owner, environment-only selection: with no config/backend, a
+# SQUAD_BACKEND that selects tuios is the base's selection, so its refused
+# dispatch is recorded. The following plain dispatch then must not quietly resolve
+# to tmux: the record refuses it and tmux is never invoked.
+test_env_selected_refusal_is_recorded_and_blocks_the_substitute() {
+  local rec id out status
+  id=backend-env-selected-refusal
+  rec=$(make_case env-selected-refusal "$id" '1 2 3')
+  read_case "$rec"
+  rm -f "$HOME_DIR/config/backend"
+
+  out=$(RUN_SQUAD_BACKEND=tuios run_spawn "$id" 1 0)
+  status=$?
+  [ "$status" -ne 0 ] || fail "an environment-selected backend must stop the dispatch when it refuses: $out"
+  assert_present "$HOME_DIR/state/.backend-refusal" 'an environment-selected refusal must leave a durable record'
+  assert_grep 'backend=tuios' "$HOME_DIR/state/.backend-refusal" 'the record must name the environment-selected backend'
+
+  out=$(run_spawn "$id" 1 0)
+  status=$?
+  [ "$status" -ne 0 ] || fail "a plain dispatch must not substitute for the refused selection: $out"
+  assert_contains "$out" 'refusing to spawn on backend=tmux' 'the plain dispatch must be refused by the standing record'
+  [ "$(tmux_invocations)" = 0 ] || fail 'the substituting backend must never be invoked after an environment-selected refusal'
+  pass 'an environment-selected refusal is recorded and blocks the plain substitute'
+}
+
+# Clause (b), contention: a dispatch that cannot take its turn in the session's
+# allocation queue because another dispatch holds it is contention, not the
+# backend refusing. It stops, records nothing, and an existing record is untouched.
+test_contended_allocation_queue_records_no_refusal() {
+  local rec id holder out status lockfile
+  id=backend-contended-queue
+  rec=$(make_case contended-queue "$id" '')
+  read_case "$rec"
+  lockfile="$CASE_DIR/runtime/.squad-tuios-workspace-owned.flock"
+  ( exec 9>"$lockfile" && flock -x 9 && exec sleep 120 ) &
+  holder=$!
+  for _ in $(seq 1 100); do
+    flock -n "$lockfile" true 2>/dev/null || break
+    sleep 0.1
+  done
+  flock -n "$lockfile" true 2>/dev/null && { kill "$holder" 2>/dev/null; fail 'the allocation queue must be held before the dispatch starts'; }
+
+  out=$(run_spawn "$id" 0 0)
+  status=$?
+  kill "$holder" 2>/dev/null || true
+  wait "$holder" 2>/dev/null || true
+  [ "$status" -ne 0 ] || fail "a dispatch behind a held allocation queue must stop: $out"
+  assert_contains "$out" 'is busy behind another dispatch' 'the contention must be reported with its own message'
+  assert_absent "$HOME_DIR/state/.backend-refusal" 'contention on the allocation queue must not record a backend refusal'
+  assert_not_contains "$out" 'next action:' 'contention must not print a backend next action'
+  assert_absent "$HOME_DIR/state/$id.meta" 'a stopped dispatch must publish no task record'
+  [ "$(tmux_invocations)" = 0 ] || fail 'contention must never move the mission to another backend'
+  pass 'contention on the allocation queue stops the dispatch without recording a backend refusal'
 }
 
 test_refused_configured_backend_is_recorded
@@ -683,5 +738,7 @@ test_relaunch_provenance_read_failure_is_recorded_as_a_backend_refusal
 test_configured_refusal_is_recorded_under_an_env_override
 test_refusal_clears_when_config_no_longer_selects_the_backend
 test_interrupt_during_create_call_records_no_refusal
+test_env_selected_refusal_is_recorded_and_blocks_the_substitute
+test_contended_allocation_queue_records_no_refusal
 
 echo "# all sq-spawn-backend-refusal tests passed"

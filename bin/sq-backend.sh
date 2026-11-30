@@ -277,6 +277,20 @@ fm_backend_base_configured() {
   printf ''
 }
 
+# fm_backend_selected: the one owner of which backend this base genuinely selects -
+# config/backend when the base sets it, else the SQUAD_BACKEND override, else
+# empty. Refusal recording and the divergence baseline both read it, so an
+# environment-only selection is as durable as a configured one.
+fm_backend_selected() {
+  local v
+  v=$(fm_backend_base_configured)
+  if [ -n "$v" ]; then
+    printf '%s' "$v"
+    return 0
+  fi
+  printf '%s' "${SQUAD_BACKEND:-}"
+}
+
 # fm_backend_name: resolve the ACTIVE backend for a NEW spawn, absent an
 # explicit per-task override. Precedence: SQUAD_BACKEND env, then config/backend
 # (a single word on its first non-empty line, mirroring config/crew-harness),
@@ -334,6 +348,7 @@ fm_backend_name() {
 #
 # Layout is the ordinary `key=value` line format every Squad record uses:
 #   backend=<name that refused>
+#   configured=<config/backend when it refused, empty when none was set>
 #   at=<UTC timestamp of the refusal>
 #   reason=<one line of the refusal, repeatable>
 #   next_action=<what clears it>
@@ -376,6 +391,7 @@ fm_backend_refusal_write() {  # <backend> <reason, one or more lines>
   tmp="$path.tmp.$$"
   {
     printf 'backend=%s\n' "$backend"
+    printf 'configured=%s\n' "$(fm_backend_base_configured)"
     printf 'at=%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
     while IFS= read -r line; do
       [ -n "$line" ] || continue
