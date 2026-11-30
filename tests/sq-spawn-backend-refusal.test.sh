@@ -338,7 +338,7 @@ test_held_workspace_waits_in_the_configured_backend() {
 # The record clears on the event that genuinely ends the refusal: a spawn that
 # succeeds on the configured backend.
 test_refusal_record_clears_when_the_configured_backend_serves_again() {
-  local rec id out status
+  local rec id out status leftovers
   id=backend-refusal-clears
   rec=$(make_case refusal-clears "$id" '1 2 3')
   read_case "$rec"
@@ -353,6 +353,8 @@ test_refusal_record_clears_when_the_configured_backend_serves_again() {
   expect_code 0 "$status" "the retry must succeed once a workspace frees: $out"
   assert_absent "$HOME_DIR/state/.backend-refusal" \
     'a successful spawn on the recorded backend must clear the refusal record'
+  leftovers=("$CASE_DIR"/tmp/sq-spawn-backend.*)
+  [ ! -e "${leftovers[0]}" ] || fail 'a successful dispatch must not leave a refusal capture file behind'
   pass 'a refusal record clears when the configured backend serves the next dispatch'
 }
 

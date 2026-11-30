@@ -743,6 +743,8 @@ spawn_backend_refusal_capture_close() {
 spawn_backend_refusal_capture_end() {
   spawn_backend_refusal_capture_close
   SPAWN_BACKEND_CAPTURE_ARMED=0
+  [ -z "$SPAWN_BACKEND_CAPTURE_LOG" ] || rm -f "$SPAWN_BACKEND_CAPTURE_LOG"
+  SPAWN_BACKEND_CAPTURE_LOG=
 }
 
 spawn_backend_refusal_task_owned() {
@@ -1073,8 +1075,6 @@ if [ "${#POS[@]}" -gt 0 ] && [ "${POS[0]}" != "$idpart" ] && case "$idpart" in *
   # A batch coordinator only re-execs this script once per task; each child owns
   # its own backend refusal record, so the coordinator records nothing itself.
   spawn_backend_refusal_capture_end
-  [ -z "$SPAWN_BACKEND_CAPTURE_LOG" ] || rm -f "$SPAWN_BACKEND_CAPTURE_LOG"
-  SPAWN_BACKEND_CAPTURE_LOG=
   BACKEND_CONFIGURED=
   if [ "$DECISION_PROFILE_SET" -eq 1 ] || [ "$DECISION_REASON_SET" -eq 1 ] || [ "$QUOTA_SET" -eq 1 ]; then
     echo "error: --decision-profile, --decision-reason and --quota-summary are per task; spawn each pair singly to set its decision" >&2
