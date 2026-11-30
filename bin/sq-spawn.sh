@@ -779,9 +779,10 @@ spawn_backend_create_failed() {  # <status>: 3 is the adapter's task-owned label
   spawn_backend_adapter_failed "$1"
 }
 
-spawn_backend_preflight_exit() {
-  spawn_backend_refusal_settle 1 || true
-  exit 1
+spawn_backend_preflight_exit() {  # [<status>]: an interrupt in preflight is task-owned, never a refusal
+  local status=${1:-1}
+  spawn_backend_refusal_settle "$status" || true
+  spawn_backend_adapter_failed "$status"
 }
 
 # spawn_backend_refusal_settle: turn a finished dispatch into the durable
@@ -902,8 +903,8 @@ if [ -n "$BACKEND_DIVERGED_FROM" ]; then
   echo "NOTICE: backend=$BACKEND diverges from the configured backend=$BACKEND_DIVERGED_FROM; this is a per-task override, legal only under current authority for this exact task, and the divergence is recorded with the task" >&2
 fi
 spawn_backend_refusal_capture_begin
-fm_backend_validate_spawn "$BACKEND" || spawn_backend_preflight_exit
-fm_backend_source "$BACKEND" || spawn_backend_preflight_exit
+fm_backend_validate_spawn "$BACKEND" || spawn_backend_preflight_exit $?
+fm_backend_source "$BACKEND" || spawn_backend_preflight_exit $?
 if [ "$BACKEND" = orca ] && [ "$KIND" = xo ]; then
   echo "error: backend=orca does not support --xo spawns yet" >&2
   spawn_backend_preflight_exit
@@ -922,8 +923,8 @@ if [ "$BACKEND" = herdr-core ] && [ "$KIND" = xo ]; then
 fi
 ORCA_HOST_WORKSPACE_ID=
 if [ "$BACKEND" = orca ]; then
-  fm_backend_orca_runtime_check || spawn_backend_preflight_exit
-  ORCA_HOST_WORKSPACE_ID=$(fm_backend_orca_host_workspace "$SQUAD_BASE") || spawn_backend_preflight_exit
+  fm_backend_orca_runtime_check || spawn_backend_preflight_exit $?
+  ORCA_HOST_WORKSPACE_ID=$(fm_backend_orca_host_workspace "$SQUAD_BASE") || spawn_backend_preflight_exit $?
 fi
 # Preflight ends here: everything after this point that can still refuse is the
 # task's own setup, not the backend's.
