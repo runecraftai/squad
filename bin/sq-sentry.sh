@@ -1090,16 +1090,22 @@ signal_wake_sig() {  # <signal-file>
   esac
 }
 
-# Advance one signal's .seen-* suppressor after that signal was surfaced or
-# intentionally absorbed. A .status write also settles the turn-end notification
-# that belongs to the same status state: the harness turn-end hook lands right
-# after it, and with signal_wake_sig's pairing that trailing touch is the same
-# state, never a second wake.
-mark_signal_seen() {  # <seen-file> <sig> <signal-file>
-  printf '%s' "$2" > "$1"
+# Pending entries carry "<own-sig>|<wake-sig>": the file's own size:mtime at scan
+# time (the touch identity) and its wake signature (the paired status signature
+# for a .turn-ended marker). An absorbed entry advances only its own marker, so a
+# later touch is classified again exactly as before. A surfaced entry advances its
+# wake signature, and a surfaced .status write also settles the turn-end marker
+# of the same status state: the harness turn-end hook lands right after it, and
+# that trailing touch is the same state, never a second wake.
+mark_signal_absorbed() {  # <seen-file> <sig> <signal-file>
+  printf '%s' "${2%%|*}" > "$1"
+}
+
+mark_signal_surfaced() {  # <seen-file> <sig> <signal-file>
+  printf '%s' "${2#*|}" > "$1"
   case "${3##*/}" in
     *.status)
-      printf '%s' "$2" > "$STATE/.seen-$(basename "${3%.status}.turn-ended" | tr '.' '_')"
+      printf '%s' "${2#*|}" > "$STATE/.seen-$(basename "${3%.status}.turn-ended" | tr '.' '_')"
       ;;
   esac
 }
@@ -1114,13 +1120,16 @@ scan_signals() {
       continue
     fi
     sig=$(signal_wake_sig "$f") || continue
-    [ "$sig" = "$(cat "$sf" 2>/dev/null)" ] && continue
+    own=$(stat_sig "$f") || continue
+    case "$(cat "$sf" 2>/dev/null)" in
+      "$own"|"$sig") continue ;;
+    esac
     task=$(basename "$f"); task=${task%.*}
     if grep -q '^orca_host_workspace_id=' "$STATE/$task.meta" 2>/dev/null; then
       "$SCRIPT_DIR/sq-orca-tab.sh" "$task" sync >&2 || triage_log "Orca tab update deferred for $task"
     fi
     retire_terminal_agentless_signal "$f" && continue
-    printf '%s\t%s\t%s\n' "$sf" "$sig" "$f"
+    printf '%s\t%s|%s\t%s\n' "$sf" "$own" "$sig" "$f"
   done
   return 0
 }
@@ -1618,7 +1627,7 @@ EOF
       [ -n "$compaction_reason" ] && signal_compaction_mark_notified $files
       while IFS=$(printf '\t') read -r sf sig f; do
         [ -n "$sf" ] || continue
-        mark_signal_seen "$sf" "$sig" "$f"
+        mark_signal_surfaced "$sf" "$sig" "$f"
         mark_surfaced "$f"
       done <<EOF
 $pending
@@ -1627,7 +1636,7 @@ EOF
     else
       while IFS=$(printf '\t') read -r sf sig f; do
         [ -n "$sf" ] || continue
-        mark_signal_seen "$sf" "$sig" "$f"
+        mark_signal_absorbed "$sf" "$sig" "$f"
       done <<EOF
 $pending
 EOF

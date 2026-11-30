@@ -761,6 +761,48 @@ test_turn_ended_one_wake_per_status_state() {
   pass 'a repeated turn-end for one unchanged status state wakes once, and a real change wakes again'
 }
 
+# --- a turn-end absorbed as working still surfaces once it stops working --------
+# The status pairing must not weaken the swallowed-finish guard: a worker that wrote
+# "working:" (absorbed while its pipeline runs) and then ends its turn with no new
+# status, now no longer provably working, must wake Squad once. Only a surfaced wake
+# settles the paired state, so the further touches of that state stay absorbed.
+
+test_turn_ended_working_then_stopped_surfaces_once() {
+  local dir state fakebin out pid
+  dir=$(make_case turn-ended-working-stopped); state="$dir/state"; fakebin="$dir/fakebin"; out="$dir/watch.out"
+  printf 'id=task\n' > "$state/task.meta"
+  printf 'working: compiling step 2\n' > "$state/task.status"
+  : > "$state/task.turn-ended"
+  export SQUAD_FAKE_CREW_STATE='state: working · source: run-step · validating (running)'
+  watch_bg "$state" "$fakebin" "$out"
+  pid=$!
+  if ! wait_live "$pid" 30; then
+    reap "$pid"; fail "a turn-end of a provably working crew was surfaced: $(cat "$out")"
+  fi
+  reap "$pid"
+  [ ! -s "$out" ] || fail "provably-working turn-end printed a wake reason: $(cat "$out")"
+  export SQUAD_FAKE_CREW_STATE='state: unknown · source: none · no current-state source available'
+  : > "$state/task.turn-ended"
+  set_mtime "$(( $(date +%s) + 40 ))" "$state/task.turn-ended"
+  : > "$out"
+  watch_bg "$state" "$fakebin" "$out"
+  pid=$!
+  wait_for_exit "$pid" 40 || { reap "$pid"; fail "a turn-end that stopped working after an absorbed working: did not surface"; }
+  grep -F "signal: $state/task.turn-ended" "$out" >/dev/null \
+    || fail "surfaced turn-end did not name the turn-end signal: $(cat "$out")"
+  : > "$state/task.turn-ended"
+  set_mtime "$(( $(date +%s) + 80 ))" "$state/task.turn-ended"
+  : > "$out"
+  watch_bg "$state" "$fakebin" "$out"
+  pid=$!
+  if wait_for_exit "$pid" 25; then
+    fail "a further touch of the surfaced unchanged status state woke Squad again: $(cat "$out")"
+  fi
+  reap "$pid"
+  [ ! -s "$out" ] || fail "a further touch of the surfaced unchanged status state printed a wake: $(cat "$out")"
+  pass "a turn-end absorbed as working surfaces once when the crew stops working, then stays absorbed"
+}
+
 # --- a turn-end whose task record is gone is dropped, not surfaced -------------
 # A completed teardown removes the task's meta, status, and turn-end marker, but a
 # late turn-end hook touch can recreate the marker after the record is gone. With
@@ -4844,6 +4886,7 @@ test_provably_working_signal_absorbed
 test_turn_ended_provably_working_absorbed
 test_turn_ended_not_working_surfaced
 test_turn_ended_one_wake_per_status_state
+test_turn_ended_working_then_stopped_surfaces_once
 test_orphan_turn_ended_dropped
 test_orphan_signal_dropped_inside_grace
 test_turn_ended_compaction_without_status_surfaced
