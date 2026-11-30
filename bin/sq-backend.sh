@@ -249,8 +249,10 @@ fm_backend_detect_cmux_app_is_ancestor() {
 # empty when nothing is explicitly configured. Runtime auto-detection and the
 # tmux default are resolution, never configuration, so they are absent here.
 # This is the resolution owner for a new spawn: fm_backend_name builds on it. The
-# divergence guard and the refusal record read fm_backend_base_configured instead,
-# so an environment override never decides what the base configures.
+# divergence baseline reads fm_backend_selected (config/backend first, then
+# SQUAD_BACKEND), and the refusal record reads fm_backend_refusal_source, which
+# accepts either selection. Only the refusal's clear rule reads
+# fm_backend_base_configured, so an environment override never ends a refusal.
 fm_backend_configured() {
   if [ -n "${SQUAD_BACKEND:-}" ]; then
     printf '%s' "$SQUAD_BACKEND"
@@ -275,10 +277,9 @@ fm_backend_base_configured() {
   printf ''
 }
 
-# fm_backend_selected: the one owner of which backend this base genuinely selects -
-# config/backend when the base sets it, else the SQUAD_BACKEND override, else
-# empty. Refusal recording and the divergence baseline both read it, so an
-# environment-only selection is as durable as a configured one.
+# fm_backend_selected: which backend this base selects - config/backend when the
+# base sets it, else the SQUAD_BACKEND override, else empty. The divergence
+# baseline reads it.
 fm_backend_selected() {
   local v
   v=$(fm_backend_base_configured)
@@ -338,21 +339,35 @@ fm_backend_name() {
 # survives the dispatch's own process and the unit's state shows it.
 #
 # It is written by the refused spawn (bin/sq-spawn.sh), read by every later
-# dispatch of the same base, and cleared by the two events that genuinely end
-# the refusal: a successful spawn on the recorded backend, or a configuration
-# change that stops selecting it. There is deliberately no separate override
-# knob - a commander who wants a different backend changes config/backend, and
-# that change is itself the auditable act.
+# dispatch of the same base, and stamped with where the base's selection of the
+# refused backend came from: `config` when config/backend named it, `env` when
+# only SQUAD_BACKEND did. A record ends in one of two ways. A successful spawn on
+# the recorded backend always clears it. A `config` record also clears when
+# config/backend stops naming the recorded backend; an `env` record never clears
+# on an environment change, because an override changing or disappearing is
+# exactly the bypass this record exists to stop. There is deliberately no
+# separate override knob - a commander who wants a different backend changes
+# config/backend, and that change is itself the auditable act.
 #
 # Layout is the ordinary `key=value` line format every Squad record uses:
 #   backend=<name that refused>
-#   configured=<the base's explicit selection when it refused, empty when none was set>
+#   source=<config|env: where the base selected it>
 #   at=<UTC timestamp of the refusal>
 #   reason=<one line of the refusal, repeatable>
 #   next_action=<what clears it>
 
 fm_backend_refusal_path() {
   printf '%s/.backend-refusal' "$SQUAD_BACKEND_STATE_DIR"
+}
+
+fm_backend_refusal_source() {  # <backend> -> config|env when the base selects it, else empty
+  local backend=$1
+  [ -n "$backend" ] || return 0
+  if [ "$backend" = "$(fm_backend_base_configured)" ]; then
+    printf 'config'
+  elif [ "$backend" = "${SQUAD_BACKEND:-}" ]; then
+    printf 'env'
+  fi
 }
 
 fm_backend_refusal_field() {  # <key> -> last recorded value, or empty
@@ -383,13 +398,14 @@ fm_backend_refusal_next_action() {  # <backend>
 }
 
 fm_backend_refusal_write() {  # <backend> <reason, one or more lines>
-  local backend=$1 reason=$2 path tmp line
+  local backend=$1 reason=$2 path tmp line stamp
   path=$(fm_backend_refusal_path)
+  stamp=$(fm_backend_refusal_source "$backend")
   mkdir -p "$(dirname "$path")" || return 1
   tmp="$path.tmp.$$"
   {
     printf 'backend=%s\n' "$backend"
-    printf 'configured=%s\n' "$(fm_backend_selected)"
+    printf 'source=%s\n' "$stamp"
     printf 'at=%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
     while IFS= read -r line; do
       [ -n "$line" ] || continue

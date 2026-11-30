@@ -670,9 +670,10 @@ test_interrupt_during_create_call_records_no_refusal() {
 
 # Clause (b), one owner, environment-only selection: with no config/backend, a
 # SQUAD_BACKEND that selects tuios is the base's selection, so its refused
-# dispatch is recorded. Withdrawing that selection ends the refusal the same way a
-# config/backend change does: the record clears with a notice, never silently.
-test_env_selected_refusal_is_recorded_and_clears_when_the_selection_is_withdrawn() {
+# dispatch is recorded with source=env. Withdrawing SQUAD_BACKEND never clears
+# that record - the environment is an override, not configuration - so the
+# substitute stays refused, and only a successful spawn on tuios clears it.
+test_env_selected_refusal_survives_env_change_and_clears_on_a_served_spawn() {
   local rec id out status
   id=backend-env-selected-refusal
   rec=$(make_case env-selected-refusal "$id" '1 2 3')
@@ -684,11 +685,46 @@ test_env_selected_refusal_is_recorded_and_clears_when_the_selection_is_withdrawn
   [ "$status" -ne 0 ] || fail "an environment-selected backend must stop the dispatch when it refuses: $out"
   assert_present "$HOME_DIR/state/.backend-refusal" 'an environment-selected refusal must leave a durable record'
   assert_grep 'backend=tuios' "$HOME_DIR/state/.backend-refusal" 'the record must name the environment-selected backend'
+  assert_grep 'source=env' "$HOME_DIR/state/.backend-refusal" 'the record must say the environment selected the refused backend'
 
   out=$(run_spawn "$id" 1 0)
-  assert_contains "$out" 'cleared the tuios refusal' 'withdrawing the environment selection must announce the cleared refusal'
-  assert_absent "$HOME_DIR/state/.backend-refusal" 'withdrawing the environment selection must clear the record'
-  pass 'an environment-selected refusal is recorded and clears with a notice when the selection is withdrawn'
+  status=$?
+  [ "$status" -ne 0 ] || fail "withdrawing SQUAD_BACKEND must not clear an environment-selected refusal: $out"
+  assert_contains "$out" 'refusing to spawn' 'the withdrawn environment must not let the default backend take the mission'
+  assert_present "$HOME_DIR/state/.backend-refusal" 'an environment change must leave the record standing'
+  [ "$(tmux_invocations)" = 0 ] || fail 'the substituting default backend must never be invoked'
+
+  : > "$CASE_DIR/held"
+  out=$(RUN_SQUAD_BACKEND=tuios run_spawn "$id" 1 0)
+  status=$?
+  expect_code 0 "$status" "a spawn on the recorded backend must succeed once its workspace is free: $out"
+  assert_absent "$HOME_DIR/state/.backend-refusal" 'a successful spawn on the recorded backend must clear the record'
+  pass 'an environment-selected refusal survives an environment change and clears only on a served spawn'
+}
+
+# Clause (b), one owner, split selection: config/backend names tmux while
+# SQUAD_BACKEND names tuios. The override's refused tuios dispatch is still the
+# base's selection, so it is recorded. A later plain dispatch resolves to the
+# configured tmux, and that substitute is refused while the record stands.
+test_env_refusal_under_a_differing_config_is_recorded_and_blocks_the_config_backend() {
+  local rec id out status before
+  id=backend-config-env-split
+  rec=$(make_case config-env-split "$id" '1 2 3')
+  read_case "$rec"
+  printf 'tmux\n' > "$HOME_DIR/config/backend"
+
+  out=$(RUN_SQUAD_BACKEND=tuios run_spawn "$id" 1 0)
+  status=$?
+  [ "$status" -ne 0 ] || fail "the environment-selected tuios must stop the dispatch when it refuses: $out"
+  assert_grep 'backend=tuios' "$HOME_DIR/state/.backend-refusal" 'the environment-selected refusal must be recorded under a differing config'
+  before=$(tmux_invocations)
+
+  out=$(run_spawn "$id" 1 0)
+  status=$?
+  [ "$status" -ne 0 ] || fail "the configured tmux must not take the mission while the tuios refusal stands: $out"
+  assert_contains "$out" 'refusing to spawn' 'the plain dispatch must be refused by the standing record'
+  [ "$(tmux_invocations)" = "$before" ] || fail 'the configured tmux must never be invoked while the record stands'
+  pass 'an environment refusal under a differing config is recorded and blocks the configured backend'
 }
 
 # Clause (b), one owner, ambient resolution: a base that selects nothing resolves to
@@ -796,7 +832,8 @@ test_relaunch_provenance_read_failure_is_recorded_as_a_backend_refusal
 test_configured_refusal_is_recorded_under_an_env_override
 test_refusal_clears_when_config_no_longer_selects_the_backend
 test_interrupt_during_create_call_records_no_refusal
-test_env_selected_refusal_is_recorded_and_clears_when_the_selection_is_withdrawn
+test_env_selected_refusal_survives_env_change_and_clears_on_a_served_spawn
+test_env_refusal_under_a_differing_config_is_recorded_and_blocks_the_config_backend
 test_ambient_default_refusal_records_nothing
 test_contended_allocation_queue_records_no_refusal
 test_dispatch_queued_behind_a_long_head_keeps_its_turn

@@ -52,10 +52,13 @@
 #   the next action, and every later dispatch of the base REFUSES any other
 #   backend while that record stands, so neither an automatic retry nor a
 #   hand-passed --backend can quietly take the refused backend's place. The
-#   record clears only when a spawn on the recorded backend succeeds or when
-#   config/backend stops selecting it - changing the configured backend is the
-#   deliberate, auditable way to move a base. SQUAD_BACKEND and --backend are
-#   overrides that never clear it: while the record stands they are refused too.
+#   refusal is recorded whichever of config/backend or SQUAD_BACKEND selected the
+#   refused backend. The record clears when a spawn on the recorded backend
+#   succeeds; a record that config/backend selected also clears when config/backend
+#   stops naming it - changing the configured backend is the deliberate,
+#   auditable way to move a base. SQUAD_BACKEND and --backend are overrides that
+#   never clear an environment-selected record, and while any record stands they
+#   are refused too.
 #   A per-task --backend that diverges from the
 #   configured backend stays legal under current authority for that exact task,
 #   and it is never silent: it prints a notice naming both backends and records
@@ -789,7 +792,7 @@ spawn_backend_preflight_exit() {  # [<status>]: an interrupt in preflight is tas
 # record. Called last in the EXIT trap, after every cleanup warning, because it
 # consumes the captured stderr.
 spawn_backend_refusal_settle() {  # <exit-status>
-  local status=$1 log reason line armed selected owner
+  local status=$1 log reason line armed owner
   armed=$SPAWN_BACKEND_CAPTURE_ARMED
   SPAWN_BACKEND_CAPTURE_ARMED=0
   spawn_backend_refusal_capture_close
@@ -810,14 +813,11 @@ spawn_backend_refusal_settle() {  # <exit-status>
   [ "$status" -lt 128 ] || armed=0
   # Only a failure INSIDE a capture window is a backend refusal: everything
   # between the windows belongs to the task's own setup. The refusal record names
-  # only a backend the base explicitly selects; an ambient resolution (runtime
-  # auto-detection or the tmux default) selects nothing, so its refusal is never
-  # recorded and never locks out another backend.
-  owner=$(fm_backend_selected)
-  if [ "$armed" != 1 ] \
-     || [ -z "${BACKEND:-}" ] \
-     || [ -z "$owner" ] \
-     || [ "$BACKEND" != "$owner" ]; then
+  # only a backend the base selects, through config/backend or SQUAD_BACKEND; an
+  # ambient resolution (runtime auto-detection or the tmux default) selects
+  # nothing, so its refusal is never recorded and never locks out another backend.
+  owner=$(fm_backend_refusal_source "${BACKEND:-}")
+  if [ "$armed" != 1 ] || [ -z "$owner" ]; then
     [ -z "$log" ] || rm -f "$log"
     return 0
   fi
@@ -846,28 +846,31 @@ spawn_backend_refusal_settle() {  # <exit-status>
   echo "error: next action: $(fm_backend_refusal_next_action "${BACKEND:-unknown}")" >&2
 }
 
-# spawn_backend_refusal_guard: a refused configured backend stays refused until
-# it succeeds or the base's explicit selection stops naming it, so nothing can
-# quietly take its place. A per-task or one-launch override never ends the
-# refusal, and a selection change that does end it is announced.
+# spawn_backend_refusal_guard: a refused backend stays refused until it succeeds,
+# so nothing can quietly take its place. A record that config/backend selected
+# also ends when config/backend stops naming it, and that change is announced. A
+# record that only SQUAD_BACKEND selected is never ended by an environment change.
+# A per-task or one-launch override never ends a refusal either.
 spawn_backend_refusal_guard() {
-  local recorded reason next configured stamped
+  local recorded reason next source current clears
   recorded=$(fm_backend_refusal_field backend)
   [ -n "$recorded" ] || return 0
-  configured=$(fm_backend_selected)
-  stamped=$(fm_backend_refusal_field configured)
-  if [ "$configured" != "$stamped" ] && [ "$configured" != "$recorded" ]; then
+  source=$(fm_backend_refusal_field source)
+  current=$(fm_backend_base_configured)
+  if [ "$source" = config ] && [ "$current" != "$recorded" ]; then
     fm_backend_refusal_clear
-    echo "NOTICE: cleared the $recorded refusal: the base's backend selection changed from '${stamped:-unset}' to '${configured:-unset}', which no longer selects $recorded" >&2
+    echo "NOTICE: cleared the $recorded refusal: config/backend changed from '$recorded' to '${current:-unset}', which no longer selects $recorded" >&2
     return 0
   fi
   [ "$BACKEND" != "$recorded" ] || return 0
   reason=$(fm_backend_refusal_reasons)
   next=$(fm_backend_refusal_field next_action)
+  clears="a $recorded spawn succeeds"
+  [ "$source" != config ] || clears="$clears or config/backend stops selecting $recorded"
   echo "error: backend=$recorded refused the last dispatch, so it is still the backend of record; refusing to spawn on backend=$BACKEND" >&2
   echo "error: refusal: ${reason:-unrecorded}" >&2
   echo "error: next action: ${next:-fix the $recorded refusal}" >&2
-  echo "error: the refusal record is $(fm_backend_refusal_path); it clears when a $recorded spawn succeeds or config/backend stops selecting $recorded" >&2
+  echo "error: the refusal record is $(fm_backend_refusal_path); it clears when $clears" >&2
   exit 1
 }
 
