@@ -848,9 +848,10 @@ spawn_backend_refusal_settle() {  # <exit-status>
 
 # spawn_backend_refusal_guard: a refused backend stays refused until it succeeds,
 # so nothing can quietly take its place. A configuration change ends the record
-# and is announced: config/backend set to another known backend, or removed while
-# the record was stamped config. An environment value never ends a record, so a
-# bare SQUAD_BACKEND change leaves an env-stamped refusal standing. A relaunch of
+# and is announced: config/backend set to a known backend that differs from both
+# the recorded one and the config in force at the refusal, or removed while the
+# record was stamped config. An environment value never ends a record, so a bare
+# SQUAD_BACKEND change leaves an env-stamped refusal standing. A relaunch of
 # an existing task already on the backend this dispatch resolves to is exempt,
 # since it recovers work that lives there rather than moving the mission.
 spawn_backend_refusal_guard() {
@@ -862,7 +863,7 @@ spawn_backend_refusal_guard() {
   current=$(fm_backend_base_configured)
   changed=0
   if [ -n "$current" ]; then
-    if fm_backend_is_known "$current" && [ "$current" != "$recorded" ]; then
+    if fm_backend_is_known "$current" && [ "$current" != "$recorded" ] && [ "$current" != "$refused_config" ]; then
       changed=1
     fi
   elif [ "$source" = config ]; then
@@ -870,7 +871,11 @@ spawn_backend_refusal_guard() {
   fi
   if [ "$changed" = 1 ]; then
     fm_backend_refusal_clear
-    echo "NOTICE: cleared the $recorded refusal: config/backend changed from '${refused_config:-unset}' to '${current:-unset}'" >&2
+    if [ -n "$current" ]; then
+      echo "NOTICE: cleared the $recorded refusal: config/backend now selects '$current' (it was '${refused_config:-unset}' when $recorded was refused)" >&2
+    else
+      echo "NOTICE: cleared the $recorded refusal: config/backend is now unset (it was '${refused_config:-unset}' when $recorded was refused)" >&2
+    fi
     return 0
   fi
   [ "$BACKEND" != "$recorded" ] || return 0

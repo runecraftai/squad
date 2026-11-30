@@ -706,11 +706,12 @@ test_env_selected_refusal_survives_env_change_and_clears_on_a_served_spawn() {
 
 # Clause (b), one owner, split selection: config/backend names tmux while
 # SQUAD_BACKEND names tuios. The override's refused tuios dispatch is still the
-# base's selection, so it is recorded with source=env. Once the environment is
-# withdrawn, config/backend names tmux - a different backend from the recorded
-# one - which is an explicit configuration change, so the record clears and the
-# configured tmux takes the mission. A bare environment change never does this.
-test_env_refusal_is_cleared_when_config_names_another_backend() {
+# base's selection, so it is recorded with source=env. While config/backend stays
+# tmux - the value in force at the refusal - the env-stamped record must stand, so
+# a dispatch that keeps the environment in place is still the refused backend's
+# own retry and not a clear. A configuration that genuinely moves to a backend the
+# refusal did not name clears it, with a notice that states that real transition.
+test_env_refusal_clears_only_on_a_genuine_config_change() {
   local rec id out status
   id=backend-config-env-split
   rec=$(make_case config-env-split "$id" '1 2 3')
@@ -723,13 +724,27 @@ test_env_refusal_is_cleared_when_config_names_another_backend() {
   assert_grep 'backend=tuios' "$HOME_DIR/state/.backend-refusal" 'the environment-selected refusal must be recorded under a differing config'
   assert_grep 'source=env' "$HOME_DIR/state/.backend-refusal" 'the environment-selected refusal must be stamped env'
 
-  out=$(run_spawn "$id" 1 0)
+  out=$(RUN_SQUAD_BACKEND=tuios run_spawn "$id" 1 0)
+  assert_not_contains "$out" 'cleared the tuios refusal' 'an unchanged config must not clear the env-stamped record'
+  assert_present "$HOME_DIR/state/.backend-refusal" 'an env-stamped record must stand while config/backend has not moved'
+  [ "$(tmux_invocations)" = 0 ] || fail 'a refusal standing on an unchanged config must not reach the tmux default'
+
+  rec=$(make_case config-genuine-change "$id-genuine" '1 2 3')
+  read_case "$rec"
+  rm -f "$HOME_DIR/config/backend"
+  out=$(RUN_SQUAD_BACKEND=tuios run_spawn "$id-genuine" 1 0)
   status=$?
-  expect_code 0 "$status" "the configured tmux must take the mission once config/backend names it: $out"
-  assert_contains "$out" 'cleared the tuios refusal' \
-    'the configuration naming another backend must clear the env-stamped record and say so'
-  assert_absent "$HOME_DIR/state/.backend-refusal" 'an env-stamped record must clear when config/backend names another backend'
-  pass 'an environment-stamped refusal clears when config/backend names another backend'
+  [ "$status" -ne 0 ] || fail "the unset-config environment tuios must stop the dispatch when it refuses: $out"
+  assert_present "$HOME_DIR/state/.backend-refusal" 'the refusal under an unset config must leave a record'
+
+  printf 'tmux\n' > "$HOME_DIR/config/backend"
+  out=$(run_spawn "$id-genuine" 1 0)
+  status=$?
+  expect_code 0 "$status" "the configured tmux must take the mission once config/backend genuinely names it: $out"
+  assert_contains "$out" "NOTICE: cleared the tuios refusal: config/backend now selects 'tmux' (it was 'unset' when tuios was refused)" \
+    'the clearing notice must state the real config transition, not a false one'
+  assert_absent "$HOME_DIR/state/.backend-refusal" 'a genuine config change must clear the env-stamped record'
+  pass 'an environment-stamped refusal stands while config/backend is unchanged and clears on a genuine config change, with an accurate notice'
 }
 
 # Clause (b), endpoint text: a TUIOS new-window refusal records the daemon's own
@@ -908,7 +923,7 @@ test_env_selected_refusal_is_cleared_by_an_explicit_config_change() {
   out=$(run_spawn "$id" 1 0)
   status=$?
   expect_code 0 "$status" "an explicit config/backend naming tmux must clear the record and spawn: $out"
-  assert_contains "$out" "config/backend changed from 'unset' to 'tmux'" 'the configuration change must be announced'
+  assert_contains "$out" "config/backend now selects 'tmux' (it was 'unset' when tuios was refused)" 'the configuration change must be announced with its real transition'
   assert_absent "$HOME_DIR/state/.backend-refusal" 'an explicit config/backend change must clear an environment-stamped record'
   pass 'an environment-stamped refusal is cleared by an explicit config change but never by a bare environment change'
 }
@@ -991,7 +1006,7 @@ test_configured_refusal_is_recorded_under_an_env_override
 test_refusal_clears_when_config_no_longer_selects_the_backend
 test_interrupt_during_create_call_records_no_refusal
 test_env_selected_refusal_survives_env_change_and_clears_on_a_served_spawn
-test_env_refusal_is_cleared_when_config_names_another_backend
+test_env_refusal_clears_only_on_a_genuine_config_change
 test_ambient_default_refusal_records_nothing
 test_contended_allocation_queue_records_no_refusal
 test_dispatch_queued_behind_a_long_head_keeps_its_turn

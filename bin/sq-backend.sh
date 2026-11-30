@@ -345,7 +345,8 @@ fm_backend_name() {
 # refusal, so a later config change is detected as a change rather than as a
 # state the record was already written under. A record ends in one of two ways.
 # A successful spawn on the recorded backend always clears it. A configuration
-# change clears it: config/backend set to another known backend, or removed while
+# change clears it: config/backend set to a known backend that differs from both
+# the recorded backend and the config in force at the refusal, or removed while
 # the record was stamped `config`. An `env` record never clears on an environment
 # change, because an override changing or disappearing is exactly the bypass this
 # record exists to stop. There is deliberately no separate override knob - a
