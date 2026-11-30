@@ -1333,7 +1333,7 @@ fm_backend_tuios_wait_transition() {  # <session> <timeout> <state_dir> <window.
   fifo_dir=$(mktemp -d "${TMPDIR:-/tmp}/sq-tuios-eventwait.XXXXXX") || { fm_backend_tuios_unusable_reason "could not create the tuios reader workspace"; return 2; }
   fifo="$fifo_dir/events"
   if ! mkfifo "$fifo" 2>/dev/null; then rm -rf "$fifo_dir"; fm_backend_tuios_unusable_reason "could not create the tuios reader fifo"; return 2; fi
-  "${reader[@]}" > "$fifo" 2>"$fifo_dir/reader.err" &
+  "${reader[@]}" > "$fifo" 2>"$fifo_dir/reader.err" 3>&- &
   reader_pid=$!
   if ! exec 9< "$fifo"; then kill "$reader_pid" 2>/dev/null || true; wait "$reader_pid" 2>/dev/null || true; rm -rf "$fifo_dir"; fm_backend_tuios_unusable_reason "could not open the tuios reader fifo"; return 2; fi
   if ! IFS= read -r -u 9 line || [ "$line" != "@subscribed" ]; then
