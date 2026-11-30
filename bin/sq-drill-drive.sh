@@ -21,8 +21,9 @@
 #
 # Declared external wait: a successful call whose run is still in the drill CI
 # monitor (active, no gate parked, waiting only for the pull request to be merged
-# or closed) appends ONE `paused [key=drill-ci-wait-<run>]:` declaration to this task's status and then
-# holds that wait inside this same invocation instead of returning to the worker.
+# or closed) appends ONE `paused [key=drill-ci-wait-<run>]:` declaration to this
+# task's status and then holds that wait inside this same invocation instead of
+# returning to the worker.
 # The hold re-reads this branch's run every SQUAD_DRILL_WAIT_POLL_SECS (default 60, min 1)
 # and prints or appends nothing while the run stays active. It ends on one of three
 # conditions:
@@ -32,20 +33,17 @@
 #     other outcome writes `failed:` carrying its status and outcome as the reason;
 #     a passed outcome whose lifecycle is unverified still writes `done:`, marked so;
 #   - the run parks at a gate: a `resolved [key=...]:` line closes the declaration,
-#     naming the gate step, and the call returns so the worker answers the gate (a
-#     appended and the call returns so the worker answers the gate (a parked gate is
-#     never held);
+#     naming the gate step, and the call returns so the worker answers the gate;
+#     a parked gate is never held;
 #   - the hold window SQUAD_DRILL_WAIT_MAX_SECS (default 600) elapses: the call
 #     returns with no new status line. The declaration stays, and the worker's next
-#     call re-enters the hold silently. The default is below bin/sq-sentry.sh's
-#     PAUSE_MAX_SECS (3600), but that age-out clock is the declaration's status mtime
-#     and a silent return does not renew it.
+#     call re-enters the hold silently. The default is below SQUAD_PAUSE_MAX_SECS
+#     (default 3600, read by bin/sq-sentry.sh), but that age-out clock is the
+#     declaration's status mtime and a silent return does not renew it.
 # A wait therefore produces at most one turn edge per hold window instead of one per
-# poll - the 2026-11-26 storm, where a delivery already reported done touched the
-# turn-end marker every 30-50s for hours. The verb and its absorb semantics are
-# owned by bin/sq-classify-lib.sh; the run-state predicates by
-# bin/sq-drill-run-lib.sh. A loop that dies mid-hold is reported once by the
-# existing declared-pause age-out.
+# poll; tests/sq-drill-drive.test.sh pins that bound. The verb and its absorb semantics
+# are owned by bin/sq-classify-lib.sh; the run-state predicates by bin/sq-drill-run-lib.sh.
+# A loop that dies mid-hold is reported once by the existing declared-pause age-out.
 # Orphaned-run releases are owned by `axi sync --recover`, not local state edits:
 # Drill must prove the recorded object is missing, durably audit the lost fixes,
 # and return custody without moving refs. Missing recovery refs alone never
