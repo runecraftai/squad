@@ -347,9 +347,10 @@ fm_backend_name() {
 # A successful spawn on the recorded backend always clears it. A configuration
 # change clears it: config/backend set to a known backend that differs from both
 # the recorded backend and the config in force at the refusal, or removed while
-# the record was stamped `config`. An `env` record never clears on an environment
-# change, because an override changing or disappearing is exactly the bypass this
-# record exists to stop. There is deliberately no separate override knob - a
+# the record was stamped `config`. An `env` record also clears when SQUAD_BACKEND
+# is withdrawn while config/backend names a known backend other than the recorded
+# one. A bare SQUAD_BACKEND change never clears it, because an override changing
+# is exactly the bypass this record exists to stop. There is deliberately no separate override knob - a
 # commander who wants a different backend changes config/backend, and that change
 # is itself the auditable act.
 #

@@ -747,8 +747,40 @@ test_env_refusal_clears_only_on_a_genuine_config_change() {
   pass 'an environment-stamped refusal stands while config/backend is unchanged and clears on a genuine config change, with an accurate notice'
 }
 
+# Clause (b), one owner, withdrawn override: config/backend names tmux while
+# SQUAD_BACKEND selected tuios when it refused. Changing the override to another
+# value never ends the record, because that is a bypass. Withdrawing the override
+# while config/backend names another backend ends it: the configured backend is no
+# longer shadowed, and the notice states that real transition.
+test_withdrawn_env_override_clears_record_when_config_names_another_backend() {
+  local rec id out status
+  id=backend-env-withdrawn-config-tmux
+  rec=$(make_case env-withdrawn-config-tmux "$id" '1 2 3')
+  read_case "$rec"
+  printf 'tmux\n' > "$HOME_DIR/config/backend"
+
+  out=$(RUN_SQUAD_BACKEND=tuios run_spawn "$id" 1 0)
+  status=$?
+  [ "$status" -ne 0 ] || fail "the environment-selected tuios must stop the dispatch when it refuses: $out"
+  assert_grep 'source=env' "$HOME_DIR/state/.backend-refusal" 'the refusal must be stamped env under a differing config'
+
+  out=$(RUN_SQUAD_BACKEND=tmux run_spawn "$id" 1 0)
+  status=$?
+  [ "$status" -ne 0 ] || fail "a changed SQUAD_BACKEND must not clear the env-stamped refusal: $out"
+  assert_present "$HOME_DIR/state/.backend-refusal" 'a changed environment value must leave the record standing'
+  [ "$(tmux_invocations)" = 0 ] || fail 'a changed environment value must not reach the substituting backend'
+
+  out=$(run_spawn "$id" 1 0)
+  status=$?
+  expect_code 0 "$status" "withdrawing SQUAD_BACKEND must let the configured tmux take the mission: $out"
+  assert_contains "$out" "NOTICE: cleared the tuios refusal: SQUAD_BACKEND is withdrawn and config/backend selects 'tmux'" \
+    'the clearing notice must state the real transition'
+  assert_absent "$HOME_DIR/state/.backend-refusal" 'withdrawing the override under a config naming another backend must clear the record'
+  pass 'an environment-stamped refusal survives a changed override and clears when the override is withdrawn under a config naming another backend'
+}
+
 # Clause (b), endpoint text: a TUIOS new-window refusal records the daemon's own
-# stderr, not the generic fallback, and the operator still sees the same text.
+# stderr, not the generic fallback, and the operator sees the text exactly once.
 test_endpoint_refusal_records_the_daemons_own_text() {
   local rec id out status daemon_text
   id=backend-new-window-daemon-text
@@ -760,6 +792,7 @@ test_endpoint_refusal_records_the_daemons_own_text() {
   status=$?
   [ "$status" -ne 0 ] || fail "a refused new-window must stop the dispatch: $out"
   assert_contains "$out" "$daemon_text" 'the daemon text must still reach the operator'
+  [ "$(printf '%s\n' "$out" | grep -c -F "$daemon_text")" = 1 ] || fail "the refusal must reach the operator as one message, not repeated: $out"
   assert_grep "reason=$daemon_text" "$HOME_DIR/state/.backend-refusal" 'the record must carry the daemon own refusal text'
   assert_no_grep 'without a captured message' "$HOME_DIR/state/.backend-refusal" 'the record must not fall back to the generic message'
   [ "$(tmux_invocations)" = 0 ] || fail 'a refused new-window must not touch another backend'
@@ -1007,6 +1040,7 @@ test_refusal_clears_when_config_no_longer_selects_the_backend
 test_interrupt_during_create_call_records_no_refusal
 test_env_selected_refusal_survives_env_change_and_clears_on_a_served_spawn
 test_env_refusal_clears_only_on_a_genuine_config_change
+test_withdrawn_env_override_clears_record_when_config_names_another_backend
 test_ambient_default_refusal_records_nothing
 test_contended_allocation_queue_records_no_refusal
 test_dispatch_queued_behind_a_long_head_keeps_its_turn

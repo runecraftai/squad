@@ -792,7 +792,7 @@ spawn_backend_preflight_exit() {  # [<status>]: an interrupt in preflight is tas
 # record. Called last in the EXIT trap, after every cleanup warning, because it
 # consumes the captured stderr.
 spawn_backend_refusal_settle() {  # <exit-status>
-  local status=$1 log reason line armed owner
+  local status=$1 log reason line armed owner captured=0
   armed=$SPAWN_BACKEND_CAPTURE_ARMED
   SPAWN_BACKEND_CAPTURE_ARMED=0
   spawn_backend_refusal_capture_close
@@ -835,6 +835,7 @@ spawn_backend_refusal_settle() {  # <exit-status>
     # One line per distinct refusal, in arrival order, so a poll that repeats the
     # same refusal cannot bury it in copies.
     reason=$(printf '%s\n' "$reason" | awk 'NF && !seen[$0]++' | tail -n 5)
+    [ -z "$reason" ] || captured=1
   fi
   [ -n "$reason" ] || reason="backend=${BACKEND:-unknown} refused the dispatch without a captured message"
   if fm_backend_refusal_write "${BACKEND:-unknown}" "$reason"; then
@@ -842,7 +843,7 @@ spawn_backend_refusal_settle() {  # <exit-status>
   else
     echo "error: backend=${BACKEND:-unknown} refused this dispatch, but the refusal could NOT be recorded in $(fm_backend_refusal_path); a later dispatch is not guarded against another backend until the record can be written" >&2
   fi
-  echo "error: refusal: $(printf '%s' "$reason" | tr '\n' ' ')" >&2
+  [ "$captured" = 1 ] || echo "error: refusal: $(printf '%s' "$reason" | tr '\n' ' ')" >&2
   echo "error: next action: $(fm_backend_refusal_next_action "${BACKEND:-unknown}")" >&2
 }
 
@@ -850,8 +851,9 @@ spawn_backend_refusal_settle() {  # <exit-status>
 # so nothing can quietly take its place. A configuration change ends the record
 # and is announced: config/backend set to a known backend that differs from both
 # the recorded one and the config in force at the refusal, or removed while the
-# record was stamped config. An environment value never ends a record, so a bare
-# SQUAD_BACKEND change leaves an env-stamped refusal standing. A relaunch of
+# record was stamped config. An env-stamped record also ends when SQUAD_BACKEND is
+# withdrawn while config/backend names another known backend. A bare SQUAD_BACKEND
+# change never ends it, so an environment value cannot bypass the refusal. A relaunch of
 # an existing task already on the backend this dispatch resolves to is exempt,
 # since it recovers work that lives there rather than moving the mission.
 spawn_backend_refusal_guard() {
@@ -861,17 +863,23 @@ spawn_backend_refusal_guard() {
   source=$(fm_backend_refusal_field source)
   refused_config=$(fm_backend_refusal_field config)
   current=$(fm_backend_base_configured)
-  changed=0
+  changed=
   if [ -n "$current" ]; then
-    if fm_backend_is_known "$current" && [ "$current" != "$recorded" ] && [ "$current" != "$refused_config" ]; then
-      changed=1
+    if fm_backend_is_known "$current" && [ "$current" != "$recorded" ]; then
+      if [ "$current" != "$refused_config" ]; then
+        changed=config
+      elif [ "$source" = env ] && [ -z "${SQUAD_BACKEND:-}" ]; then
+        changed=override
+      fi
     fi
   elif [ "$source" = config ]; then
-    changed=1
+    changed=config
   fi
-  if [ "$changed" = 1 ]; then
+  if [ -n "$changed" ]; then
     fm_backend_refusal_clear
-    if [ -n "$current" ]; then
+    if [ "$changed" = override ]; then
+      echo "NOTICE: cleared the $recorded refusal: SQUAD_BACKEND is withdrawn and config/backend selects '$current' (the environment override selected $recorded when it was refused)" >&2
+    elif [ -n "$current" ]; then
       echo "NOTICE: cleared the $recorded refusal: config/backend now selects '$current' (it was '${refused_config:-unset}' when $recorded was refused)" >&2
     else
       echo "NOTICE: cleared the $recorded refusal: config/backend is now unset (it was '${refused_config:-unset}' when $recorded was refused)" >&2
