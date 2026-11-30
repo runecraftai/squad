@@ -941,6 +941,7 @@ mkdir -p "$flock_error_bin"
 printf '#!/usr/bin/env bash\nexit 65\n' > "$flock_error_bin/flock"
 chmod +x "$flock_error_bin/flock"
 flock_error_rc=0
+# shellcheck disable=SC2016 # $1 is deliberately left for the inner bash -c to expand from its positional arguments.
 flock_error_err=$(PATH="$flock_error_bin:$PATH" XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" SQUAD_BACKEND_CONFIG_DIR="$TMP_ROOT/flock-error-config" \
   SQUAD_TUIOS_WORKSPACE_WAIT_SECS=0 timeout 10 bash -c '. "$1"; fm_backend_tuios_create_task owned sq-flock-error /tmp/wt' _ "$TUIOS_ADAPTER" 2>&1) || flock_error_rc=$?
 [ "$flock_error_rc" = 1 ] || fail "a persistent flock error must fail the allocation at once, got exit $flock_error_rc"
