@@ -365,7 +365,7 @@ fm_backend_refusal_source() {  # <backend> -> config|env when the base selects i
   [ -n "$backend" ] || return 0
   if [ "$backend" = "$(fm_backend_base_configured)" ]; then
     printf 'config'
-  elif [ "$backend" = "${SQUAD_BACKEND:-}" ]; then
+  elif [ "$backend" = "${SQUAD_BACKEND:-}" ] && fm_backend_validate_spawn "$backend" 2>/dev/null; then
     printf 'env'
   fi
 }

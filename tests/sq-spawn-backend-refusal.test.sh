@@ -139,6 +139,9 @@ case "${1:-}" in
       printf '%s\n' "$$" > "${SQUAD_FAKE_TUIOS_PIDFILE:?}"
       exec sleep 60
     fi
+    if [ -n "${SQUAD_FAKE_TUIOS_NEW_WINDOW_RC:-}" ]; then
+      exit "$SQUAD_FAKE_TUIOS_NEW_WINDOW_RC"
+    fi
     printf '%s\n' "$workspace" > "${SQUAD_FAKE_TUIOS_WORKSPACEFILE:?}"
     printf '%s\n' "${SQUAD_FAKE_TUIOS_LABEL:-$label}" > "${SQUAD_FAKE_TUIOS_WORKSPACENAMEFILE:?}"
     printf '%s\n' "${SQUAD_FAKE_TUIOS_ID:?}"
@@ -761,6 +764,48 @@ test_ambient_default_refusal_records_nothing() {
 # Clause (a), queue: a dispatch parked behind a head that holds the session's
 # allocation queue longer than one head's budget must keep its turn rather than
 # stop at the lock. The external holder stands in for a head that is still polling.
+# Clause (b), endpoint: a TUIOS new-window that refuses with status 3 is the
+# backend's own refusal, not the task-owned label collision that the same status
+# means elsewhere. It must be recorded and must not reach another backend.
+test_new_window_refusal_with_status_3_is_recorded() {
+  local rec id out status
+  id=backend-new-window-status-3
+  rec=$(make_case new-window-status-3 "$id" '')
+  read_case "$rec"
+
+  out=$(SQUAD_FAKE_TUIOS_NEW_WINDOW_RC=3 run_spawn "$id" 1 0)
+  status=$?
+  [ "$status" -ne 0 ] || fail "a refused new-window must stop the dispatch: $out"
+  assert_present "$HOME_DIR/state/.backend-refusal" 'a refused new-window with status 3 must leave a durable record'
+  assert_grep 'backend=tuios' "$HOME_DIR/state/.backend-refusal" 'the record must name the refusing backend'
+  assert_grep 'source=config' "$HOME_DIR/state/.backend-refusal" 'the record must say config/backend selected the refused backend'
+  assert_grep 'next_action=free a TUIOS workspace' "$HOME_DIR/state/.backend-refusal" 'the record must name the next action'
+  assert_absent "$HOME_DIR/state/$id.meta" 'a refused new-window must publish no task record'
+  [ "$(tmux_invocations)" = 0 ] || fail 'a refused new-window must not touch another backend'
+  pass 'a TUIOS new-window refusal with status 3 is recorded as a backend refusal'
+}
+
+# Clause (b), validation: an unknown SQUAD_BACKEND name is operator misconfiguration,
+# not the backend refusing. It stops the dispatch loudly, records nothing, and so
+# cannot lock the base out once the typo is withdrawn.
+test_unknown_env_backend_is_rejected_without_a_record() {
+  local rec id out status
+  id=backend-unknown-env-name
+  rec=$(make_case unknown-env-name "$id" '')
+  read_case "$rec"
+  rm -f "$HOME_DIR/config/backend"
+
+  out=$(RUN_SQUAD_BACKEND=tuio run_spawn "$id" 1 0)
+  status=$?
+  [ "$status" -ne 0 ] || fail "an unknown SQUAD_BACKEND must stop the dispatch: $out"
+  assert_contains "$out" "unknown backend 'tuio'" 'the typo must be reported as an unknown backend'
+  assert_absent "$HOME_DIR/state/.backend-refusal" 'an unknown backend name must not be recorded as a refusal'
+
+  out=$(run_spawn "$id" 1 0)
+  assert_not_contains "$out" 'refusing to spawn' 'withdrawing the typo must not leave a standing refusal behind'
+  pass 'an unknown SQUAD_BACKEND name is rejected without recording a backend refusal'
+}
+
 test_dispatch_queued_behind_a_long_head_keeps_its_turn() {
   local rec id out status holder lockfile
   id=backend-queued-long-head
@@ -837,5 +882,7 @@ test_env_refusal_under_a_differing_config_is_recorded_and_blocks_the_config_back
 test_ambient_default_refusal_records_nothing
 test_contended_allocation_queue_records_no_refusal
 test_dispatch_queued_behind_a_long_head_keeps_its_turn
+test_new_window_refusal_with_status_3_is_recorded
+test_unknown_env_backend_is_rejected_without_a_record
 
 echo "# all sq-spawn-backend-refusal tests passed"
