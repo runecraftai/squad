@@ -137,13 +137,17 @@ fm_event_path_clean() {
 EVENT_PATH_CONFIRMED_NAME=.event-path-confirmed
 EVENT_PATH_CONFIRMED_MAX=8
 
-# fm_event_path_confirmed_read <state-dir>: print the most recently confirmed key, or nothing.
+# fm_event_path_confirmed_read <state-dir> <backend>: print the most recently
+# confirmed backend:session key of that backend, or nothing.
 fm_event_path_confirmed_read() {
-  local file line key=""
+  local file line key="" backend=$2
+  [ -n "$backend" ] || return 0
   file="$1/$EVENT_PATH_CONFIRMED_NAME"
   [ -e "$file" ] || return 0
   while IFS= read -r line || [ -n "$line" ]; do
-    [ -z "$line" ] || key=$line
+    [ -n "$line" ] || continue
+    [ "${line%%:*}" = "$backend" ] || continue
+    key=$line
   done < "$file" 2>/dev/null
   printf '%s' "$key"
 }

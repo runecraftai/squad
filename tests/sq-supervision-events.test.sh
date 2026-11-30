@@ -1010,4 +1010,32 @@ grep -q 'herdr:default' "$TMP/ev.err" || fail "the closing line must name the ke
 [ -z "$(run_guard)" ] || fail "a closed parked key must leave the guard surface silent: '$(run_guard)'"
 pass "event_wait_or_sleep: a degraded key stays DEGRADED on the guard while its windows remain after a push-target move, and closes loudly once they are gone"
 
+# --- case 14: a restart keys the inherited degradation by the record's backend
+
+reset_state
+record_live_sentry || fail "could not record a live sentry for the restart-backend case"
+fm_event_path_record_write "$STATE_DIR" herdr 3 "daemon socket refused" "$(date +%s)"
+fm_event_path_confirmed_write "$STATE_DIR" herdr:s1
+fm_event_path_confirmed_write "$STATE_DIR" tuios:s2
+restart_sentry_memory
+: > "$TMP/ev.err"
+event_path_restore 2>> "$TMP/ev.err"
+[ "$_event_cap_key" = herdr:s1 ] || fail "a restart must key the inherited herdr degradation by its own confirmed key, got '$_event_cap_key'"
+[ -e "$EVENT_RECORD" ] || fail "a restart with a confirmed herdr key must keep the herdr record"
+grep -q '^backend=herdr$' "$EVENT_RECORD" || fail "the carried record must still name herdr: $(cat "$EVENT_RECORD")"
+grep -q 'CLOSED' "$TMP/ev.err" && fail "a restart with a confirmed herdr key must not close the degradation: $(cat "$TMP/ev.err")"
+
+reset_state
+record_live_sentry || fail "could not record a live sentry for the restart-no-key case"
+fm_event_path_record_write "$STATE_DIR" herdr 3 "daemon socket refused" "$(date +%s)"
+fm_event_path_confirmed_write "$STATE_DIR" tuios:s2
+restart_sentry_memory
+: > "$TMP/ev.err"
+event_path_restore 2>> "$TMP/ev.err"
+[ ! -e "$EVENT_RECORD" ] || fail "a restart with no confirmed herdr key must clear the inherited herdr record: $(cat "$EVENT_RECORD")"
+grep -q 'CLOSED' "$TMP/ev.err" || fail "a restart with no confirmed herdr key must close loudly: $(cat "$TMP/ev.err")"
+grep -q 'herdr' "$TMP/ev.err" || fail "the closing line must name the herdr backend: $(cat "$TMP/ev.err")"
+[ "$_event_cap_key" = "" ] || fail "a restart with no confirmed herdr key must not adopt tuios:s2, got '$_event_cap_key'"
+pass "event_path_restore: a restarted sentry keys the inherited degradation by the record's own backend, and closes it when that backend has no confirmed key"
+
 echo "# sq-supervision-events.test.sh: all assertions passed"

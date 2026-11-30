@@ -1417,7 +1417,7 @@ event_path_clear() {
 event_path_restore() {
   local key
   fm_event_path_record_read "$STATE" || return 0
-  key=$(fm_event_path_confirmed_read "$STATE")
+  key=$(fm_event_path_confirmed_read "$STATE" "$EVENT_PATH_BACKEND")
   if [ -z "$key" ]; then
     printf 'sentry: event path CLOSED - inherited degradation of %s has no confirmed backend:session; cleared at startup\n' \
       "$EVENT_PATH_BACKEND" >&2
