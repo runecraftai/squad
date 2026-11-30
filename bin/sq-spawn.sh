@@ -714,6 +714,8 @@ SPAWN_BACKEND_CAPTURE_TEE_PID=
 spawn_backend_refusal_capture_begin() {
   local log
   [ "$KIND" = xo ] && return 0
+  SPAWN_BACKEND_CAPTURE_ACTIVE=1
+  SPAWN_BACKEND_CAPTURE_ARMED=1
   log=$(mktemp "${TMPDIR:-/tmp}/sq-spawn-backend.XXXXXX") || return 0
   SPAWN_BACKEND_CAPTURE_LOG=$log
   # Keep the caller's stderr on a private descriptor: the tee writes there, and
@@ -721,17 +723,16 @@ spawn_backend_refusal_capture_begin() {
   exec 3>&2
   exec 2> >(tee -a "$log" >&3)
   SPAWN_BACKEND_CAPTURE_TEE_PID=$!
-  SPAWN_BACKEND_CAPTURE_ACTIVE=1
-  SPAWN_BACKEND_CAPTURE_ARMED=1
 }
 
 spawn_backend_refusal_capture_close() {
   [ "$SPAWN_BACKEND_CAPTURE_ACTIVE" = 1 ] || return 0
   SPAWN_BACKEND_CAPTURE_ACTIVE=0
+  [ -n "$SPAWN_BACKEND_CAPTURE_TEE_PID" ] || return 0
   # Closing this shell's stderr gives the tee its EOF; waiting for it before
   # reading guarantees the recorded refusal text is complete.
   exec 2>&-
-  [ -z "$SPAWN_BACKEND_CAPTURE_TEE_PID" ] || wait "$SPAWN_BACKEND_CAPTURE_TEE_PID" 2>/dev/null || true
+  wait "$SPAWN_BACKEND_CAPTURE_TEE_PID" 2>/dev/null || true
   SPAWN_BACKEND_CAPTURE_TEE_PID=
   exec 2>&3
   exec 3>&-

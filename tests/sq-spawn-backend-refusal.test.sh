@@ -383,6 +383,31 @@ test_preflight_refusal_is_recorded_and_leaves_no_capture() {
   pass 'a preflight refusal records the backend, leaves no capture file and blocks a substitute'
 }
 
+# Clause (b), capture failure: when no capture file can be created (TMPDIR is
+# unusable), a refusal inside the endpoint window is still durable. The refusal
+# text is then unavailable, so the record says so, and the substitute stays blocked.
+test_refusal_is_recorded_even_when_no_capture_file_can_be_created() {
+  local rec id out status
+  id=backend-refusal-no-capture
+  rec=$(make_case refusal-no-capture "$id" '1 2 3')
+  read_case "$rec"
+  rm -rf "$CASE_DIR/tmp"
+
+  out=$(run_spawn "$id" 1 0)
+  status=$?
+  [ "$status" -ne 0 ] || fail 'a refused configured backend must stop the dispatch without a capture file'
+  assert_present "$HOME_DIR/state/.backend-refusal" 'a refusal must be recorded even when its capture file cannot be created'
+  assert_grep 'backend=tuios' "$HOME_DIR/state/.backend-refusal" 'the record must name the refusing backend'
+  assert_grep 'reason=backend=tuios refused the dispatch without a captured message' \
+    "$HOME_DIR/state/.backend-refusal" 'the record must say the refusal text was not captured'
+
+  out=$(run_spawn "$id" 1 0 --backend tmux)
+  status=$?
+  [ "$status" -ne 0 ] || fail 'a divergent backend must be refused after an uncaptured refusal'
+  [ "$(tmux_invocations)" = 0 ] || fail 'the substituting backend must never be invoked after an uncaptured refusal'
+  pass 'a refusal is recorded and blocks a substitute even when no capture file can be created'
+}
+
 # Clause (b), task-owned: a failure in the task's own endpoint setup - here the
 # TUIOS label of this very task already names a window - stops the dispatch but
 # records nothing. The backend did not refuse, so no backend is locked out and no
@@ -413,6 +438,7 @@ test_divergence_without_a_refusal_is_recorded_not_silent
 test_held_workspace_waits_in_the_configured_backend
 test_refusal_record_clears_when_the_configured_backend_serves_again
 test_preflight_refusal_is_recorded_and_leaves_no_capture
+test_refusal_is_recorded_even_when_no_capture_file_can_be_created
 test_task_owned_endpoint_failure_is_not_recorded_as_a_refusal
 
 echo "# all sq-spawn-backend-refusal tests passed"
