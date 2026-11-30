@@ -4213,6 +4213,54 @@ test_wait_transition_clean_timeout_returns_1() {
   pass "fm_backend_herdr_wait_transition: stock macOS Bash clean timeout closes fd 9 and returns 1"
 }
 
+test_wait_transition_reader_stderr_reaches_caller() {
+  local dir state agent temp fb reader err rc
+  dir="$TMP_ROOT/wt-reader-stderr"; state="$dir/state"; agent="$dir/agents"; temp="$dir/temp"; mkdir -p "$state" "$agent" "$temp"
+  fb=$(make_herdr_eventfake "$dir")
+  reader="$dir/stderr-reader.sh"
+  printf '%s\n' '#!/usr/bin/env bash' 'printf "%s\n" "herdr socket refused: distinct-marker-7f3a" >&2' 'exit 3' > "$reader"
+  chmod +x "$reader"
+  err="$dir/caller.err"
+  rc=$(PATH="$fb:$PATH" TMPDIR="$temp" SQUAD_BACKEND_HERDR_EVENTS_FORCE=1 SQUAD_FAKE_SESSION_NAME=sess SQUAD_FAKE_SOCKET="$dir/x.sock" SQUAD_FAKE_AGENT_DIR="$agent" \
+    SQUAD_BACKEND_HERDR_EVENT_READER="$reader" \
+    bash -c '. "$0/bin/backends/herdr.sh"; fm_backend_herdr_wait_transition sess 1 "$1" sess:wG:pQ >/dev/null 2>"$2"; echo $?' "$ROOT" "$state" "$err" | tail -1)
+  [ "$rc" = 2 ] || fail "a failing reader must return 2, got $rc"
+  grep -qF 'distinct-marker-7f3a' "$err" \
+    || fail "the reader's own stderr must reach the caller so the sentry records the real reason, got: $(cat "$err")"
+  pass "fm_backend_herdr_wait_transition: the reader's own stderr reaches the caller as the failure reason"
+}
+
+test_wait_transition_pre_reader_failures_name_distinct_reasons() {
+  local dir state temp fb rc1 rc2 rc3 e1 e2 e3 unique
+  dir="$TMP_ROOT/wt-pre-reader"; state="$dir/state"; temp="$dir/temp"; mkdir -p "$state" "$temp"
+  fb=$(make_herdr_eventfake "$dir")
+  e1="$dir/none.err"; e2="$dir/unresolved.err"; e3="$dir/nopane.err"
+  rc1=$(PATH="$fb:$PATH" TMPDIR="$temp" SQUAD_BACKEND_HERDR_EVENTS_FORCE=1 SQUAD_FAKE_SESSION_NAME=sess SQUAD_FAKE_SOCKET="$dir/x.sock" \
+    bash -c '. "$0/bin/backends/herdr.sh"; fm_backend_herdr_wait_transition sess 1 "$1" >/dev/null 2>"$2"; echo $?' "$ROOT" "$state" "$e1" | tail -1)
+  rc2=$(PATH="$fb:$PATH" TMPDIR="$temp" SQUAD_BACKEND_HERDR_EVENTS_FORCE=1 SQUAD_FAKE_SESSION_NAME=other SQUAD_FAKE_SOCKET="$dir/x.sock" \
+    bash -c '. "$0/bin/backends/herdr.sh"; fm_backend_herdr_wait_transition sess 1 "$1" sess:wG:pQ >/dev/null 2>"$2"; echo $?' "$ROOT" "$state" "$e2" | tail -1)
+  rc3=$(PATH="$fb:$PATH" TMPDIR="$temp" SQUAD_BACKEND_HERDR_EVENTS_FORCE=1 SQUAD_FAKE_SESSION_NAME=sess SQUAD_FAKE_SOCKET="$dir/x.sock" \
+    bash -c '. "$0/bin/backends/herdr.sh"; fm_backend_herdr_wait_transition sess 1 "$1" sess: >/dev/null 2>"$2"; echo $?' "$ROOT" "$state" "$e3" | tail -1)
+  [ "$rc1" = 2 ] && [ "$rc2" = 2 ] && [ "$rc3" = 2 ] || fail "each pre-reader failure must return 2, got $rc1 $rc2 $rc3"
+  [ -s "$e1" ] && [ -s "$e2" ] && [ -s "$e3" ] || fail "each pre-reader failure must name its reason on stderr"
+  unique=$(cat "$e1" "$e2" "$e3" | sort -u | wc -l | tr -d '[:space:]')
+  [ "$unique" = 3 ] || fail "pre-reader failures must record distinct reasons, got $unique distinct"
+  pass "fm_backend_herdr_wait_transition: each pre-reader failure names its own reason on stderr"
+}
+
+test_wait_transition_dispatch_names_unusable_backend() {
+  local dir state rc err
+  dir="$TMP_ROOT/wt-dispatch-reason"; state="$dir/state"; mkdir -p "$state"
+  err="$dir/dispatch.err"
+  rc=$(bash -c '. "$0/bin/sq-backend.sh"; fm_backend_wait_transition zellij sess 1 "$1" sess:wG:pQ >/dev/null 2>"$2"; echo $?' "$ROOT" "$state" "$err" | tail -1)
+  [ "$rc" = 2 ] || fail "a non-push backend must return 2, got $rc"
+  [ -s "$err" ] || fail "a non-push backend must name why no event wait ran"
+  rc=$(bash -c '. "$0/bin/sq-backend.sh"; fm_backend_source() { return 1; }; fm_backend_wait_transition herdr sess 1 "$1" sess:wG:pQ >/dev/null 2>"$2"; echo $?' "$ROOT" "$state" "$err" | tail -1)
+  [ "$rc" = 2 ] || fail "an unloadable adapter must return 2, got $rc"
+  [ -s "$err" ] || fail "an unloadable adapter must name why no event wait ran"
+  pass "fm_backend_wait_transition: the dispatcher names why an event wait could not start"
+}
+
 # shellcheck source=bin/sq-backend.sh
 . "$ROOT/bin/sq-backend.sh"
 
@@ -4388,3 +4436,6 @@ test_wait_transition_stream_absorb_clears_then_timeout
 test_wait_transition_reader_failure_returns_2
 test_wait_transition_bad_ack_returns_2_and_cleans_up
 test_wait_transition_clean_timeout_returns_1
+test_wait_transition_reader_stderr_reaches_caller
+test_wait_transition_pre_reader_failures_name_distinct_reasons
+test_wait_transition_dispatch_names_unusable_backend

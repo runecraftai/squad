@@ -1965,3 +1965,24 @@ unset SQUAD_TUIOS_FAKE_CAPTURE
 pass 'TUIOS backend: the composer is read from its frame (boxed or ruled) - empty only when every row is blank, pending on any draft, unknown when no composer frame is proven'
 
 pass 'TUIOS backend: fake CLI covers protocol discovery, real state/prompt mapping, the agent-aware queue verdicts, restart and finished-agent recovery, and the native close'
+
+TUIOS_READER_ROOT="$TMP_ROOT/tuios-reader-root"
+TUIOS_READER_STATE="$TMP_ROOT/tuios-reader-state"
+mkdir -p "$TUIOS_READER_ROOT/bin/backends" "$TUIOS_READER_STATE"
+cat > "$TUIOS_READER_ROOT/bin/backends/tuios-eventwait.py" <<'PY'
+import sys
+sys.stderr.write('tuios daemon refused the subscribe stream: distinct-marker-9b2c\n')
+sys.exit(3)
+PY
+TUIOS_READER_ERR="$TMP_ROOT/tuios-reader.err"
+TUIOS_READER_RC=$(SQUAD_BACKEND_EVENTS_CAPABILITY_CONFIRMED=1 bash -c '. "$0/bin/backends/tuios.sh"; SQUAD_BACKEND_TUIOS_ROOT="$1"; fm_backend_tuios_wait_transition owned 1 "$2" owned:w-opaque_7 >/dev/null 2>"$3"; echo $?' "$ROOT" "$TUIOS_READER_ROOT" "$TUIOS_READER_STATE" "$TUIOS_READER_ERR" | tail -1)
+[ "$TUIOS_READER_RC" = 2 ] || fail "a failing tuios reader must return 2, got $TUIOS_READER_RC"
+grep -qF 'distinct-marker-9b2c' "$TUIOS_READER_ERR" \
+  || fail "the tuios reader's own stderr must reach the caller as the failure reason, got: $(cat "$TUIOS_READER_ERR")"
+pass 'TUIOS backend: the native event reader stderr reaches the caller as the failure reason'
+
+TUIOS_NOWINDOW_ERR="$TMP_ROOT/tuios-nowindow.err"
+TUIOS_NOWINDOW_RC=$(SQUAD_BACKEND_EVENTS_CAPABILITY_CONFIRMED=1 bash -c '. "$0/bin/backends/tuios.sh"; fm_backend_tuios_wait_transition owned 1 "$1" >/dev/null 2>"$2"; echo $?' "$ROOT" "$TUIOS_READER_STATE" "$TUIOS_NOWINDOW_ERR" | tail -1)
+[ "$TUIOS_NOWINDOW_RC" = 2 ] || fail "a tuios wait with no window must return 2, got $TUIOS_NOWINDOW_RC"
+[ -s "$TUIOS_NOWINDOW_ERR" ] || fail 'a tuios pre-reader failure must name its reason on stderr'
+pass 'TUIOS backend: a pre-reader failure names its reason on stderr'

@@ -1224,12 +1224,12 @@ fm_backend_events_capable() {  # <backend> <session>
 fm_backend_wait_transition() {  # <backend> <session> <timeout_secs> <state_dir> <pane_window...>
   local backend=$1
   shift
-  fm_backend_has_push "$backend" || return 2
-  fm_backend_source "$backend" || return 2
+  fm_backend_has_push "$backend" || { printf '%s\n' "backend $backend has no push event path" >&2; return 2; }
+  fm_backend_source "$backend" || { printf '%s\n' "backend $backend adapter could not be loaded" >&2; return 2; }
   case "$backend" in
     herdr) fm_backend_herdr_wait_transition "$@" ;;
     tuios) fm_backend_tuios_wait_transition "$@" ;;
-    *) return 2 ;;
+    *) printf '%s\n' "backend $backend has no push wait" >&2; return 2 ;;
   esac
 }
 
