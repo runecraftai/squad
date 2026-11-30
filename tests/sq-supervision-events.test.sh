@@ -42,6 +42,7 @@ reset_state() {
   : > "$SLEEP_LOG"
   _event_cap_key=""
   _event_cap_ok=0
+  _event_cap_confirmed=0
   _event_cap_fails=0
   _event_cap_degraded=0
   _event_cap_since=0
@@ -329,42 +330,64 @@ after_calls=$(wc -l < "$TMP/wtcalls" | tr -d '[:space:]')
 [ "$_event_cap_backoff" -gt 1 ] || fail "a repeated failure must widen the retry backoff, got $_event_cap_backoff"
 pass "event_wait_or_sleep: a path that stays dead keeps reporting degraded and keeps retrying on a bounded backoff"
 
-# --- case 4: a failed capability probe is a reader failure, never a silent off --
+# --- case 4: a probe that never passed is silent; a confirmed path's probe reports --
 
 reset_state
-record_live_sentry || fail "could not record a live sentry for the probe case"
+record_live_sentry || fail "could not record a live sentry for the never-confirmed probe case"
 fm_write_meta "$STATE_DIR/tk8.meta" "window=default:wG:pQ" "backend=herdr" "kind=strike"
 EVENT_CAP_FAIL_MAX=2
 EVENT_CAP_RETRY_BASE_SECS=1
 EVENT_CAP_RETRY_MAX_SECS=1
-PROBE_OK=0
 PROBE_CALLS=0
 # shellcheck disable=SC2329 # Runtime overrides called by the isolated sentry.
-fm_backend_events_capable() { PROBE_CALLS=$((PROBE_CALLS + 1)); [ "$PROBE_OK" = 1 ]; }
+fm_backend_events_capable() { PROBE_CALLS=$((PROBE_CALLS + 1)); return 1; }
 # shellcheck disable=SC2329 # Runtime overrides called by the isolated sentry.
 fm_backend_wait_transition() { printf 'WT\n' >> "$TMP/wtcalls"; return 1; }
 : > "$TMP/wtcalls"
 : > "$TMP/ev.err"
+run_events "$TMP/ev.err" 3
+[ "$PROBE_CALLS" = 1 ] || fail "a probe that never passed must be memoized for its key, not re-read every cycle, got $PROBE_CALLS calls"
+[ ! -e "$EVENT_RECORD" ] || fail "a backend that never had the capability must not publish a degradation record: $(cat "$EVENT_RECORD")"
+[ ! -s "$TMP/wtcalls" ] || fail "a probe that never passed must not reach the reader"
+[ -z "$(run_guard)" ] || fail "a backend that never had the capability must not raise a guard alarm"
+pass "event_wait_or_sleep: a probe that never passed stays silent poll-only and is memoized, never a standing alarm"
+
+reset_state
+record_live_sentry || fail "could not record a live sentry for the confirmed probe case"
+fm_write_meta "$STATE_DIR/tk8.meta" "window=default:wG:pQ" "backend=herdr" "kind=strike"
+EVENT_CAP_FAIL_MAX=1
+EVENT_CAP_RETRY_BASE_SECS=1
+EVENT_CAP_RETRY_MAX_SECS=1
+PROBE_OK=1
+PROBE_CALLS=0
+# shellcheck disable=SC2329 # Runtime overrides called by the isolated sentry.
+fm_backend_events_capable() { PROBE_CALLS=$((PROBE_CALLS + 1)); [ "$PROBE_OK" = 1 ]; }
+# shellcheck disable=SC2329 # Runtime overrides called by the isolated sentry.
+fm_backend_wait_transition() { printf 'WT\n' >> "$TMP/wtcalls"; return 2; }
+: > "$TMP/wtcalls"
+: > "$TMP/ev.err"
 run_events "$TMP/ev.err" 1
-[ ! -e "$EVENT_RECORD" ] || fail "one failed probe is below the threshold and must not publish a record yet"
+[ -e "$EVENT_RECORD" ] || fail "a confirmed path whose reader fails at the threshold must publish the degradation record"
+command sleep 1.2
+PROBE_OK=0
 run_events "$TMP/ev.err" 1
-[ -e "$EVENT_RECORD" ] || fail "a failed probe at the threshold must publish the degradation record, not switch the path off silently"
-grep -q '^failures=2$' "$EVENT_RECORD" || fail "the probe failure count must be recorded: $(cat "$EVENT_RECORD")"
-grep -qF 'capability probe failed' "$EVENT_RECORD" || fail "the probe failure reason must be recorded: $(cat "$EVENT_RECORD")"
-[ ! -s "$TMP/wtcalls" ] || fail "a failed probe must not reach the reader"
+grep -q '^failures=2$' "$EVENT_RECORD" || fail "a failed retry probe on a confirmed path must count toward the threshold: $(cat "$EVENT_RECORD")"
+grep -qF 'capability probe failed' "$EVENT_RECORD" || fail "the failed retry probe must record its reason: $(cat "$EVENT_RECORD")"
 case "$(run_guard)" in
   *'DEGRADED'*) : ;;
-  *) fail "a failed probe at the threshold must report DEGRADED on the guard surface" ;;
+  *) fail "a failed retry probe on a confirmed path must stay DEGRADED on the guard surface" ;;
 esac
 calls_before=$PROBE_CALLS
+# shellcheck disable=SC2329 # Runtime overrides called by the isolated sentry.
+fm_backend_wait_transition() { printf 'WT\n' >> "$TMP/wtcalls"; return 1; }
 command sleep 1.2
 PROBE_OK=1
 event_wait_or_sleep 2>> "$TMP/ev.err"
-[ "$PROBE_CALLS" -gt "$calls_before" ] || fail "a degraded probe path must re-probe after the bounded backoff"
-[ ! -e "$EVENT_RECORD" ] || fail "a probe that passes again must clear the degradation record"
-grep -q 'RECOVERED' "$TMP/ev.err" || fail "a probe that passes again must report the recovery: $(cat "$TMP/ev.err")"
+[ "$PROBE_CALLS" -gt "$calls_before" ] || fail "a degraded confirmed path must re-probe after the bounded backoff"
+[ ! -e "$EVENT_RECORD" ] || fail "a retry probe that passes again must clear the degradation record"
+grep -q 'RECOVERED' "$TMP/ev.err" || fail "a retry probe that passes again must report the recovery: $(cat "$TMP/ev.err")"
 [ -s "$TMP/wtcalls" ] || fail "a recovered probe must let the reader wait again"
-pass "event_wait_or_sleep: failed capability probes count toward the threshold, publish DEGRADED, re-probe on backoff, and recover visibly"
+pass "event_wait_or_sleep: a confirmed path's failing retry probe counts toward DEGRADED and its passing probe reports RECOVERED"
 
 # --- case 5: an empty window set never leaves a degraded path latched off ----
 
@@ -389,6 +412,7 @@ run_events "$TMP/ev.err" 1
 rm -f "$STATE_DIR/tk9.meta"
 event_wait_or_sleep 2>> "$TMP/ev.err"
 [ ! -e "$EVENT_RECORD" ] || fail "a cycle with no push-capable window must clear the record"
+grep -q 'CLOSED' "$TMP/ev.err" || fail "a degradation that ends because no push window remains must say CLOSED: $(cat "$TMP/ev.err")"
 fm_write_meta "$STATE_DIR/tk9.meta" "window=default:wG:pQ" "backend=herdr" "kind=strike"
 # shellcheck disable=SC2329 # Runtime overrides called by the isolated sentry.
 fm_backend_wait_transition() { printf 'WT\n' >> "$TMP/wtcalls"; return 1; }
@@ -399,6 +423,34 @@ event_wait_or_sleep 2>> "$TMP/ev.err"
 wt_after=$(wc -l < "$TMP/wtcalls" | tr -d '[:space:]')
 [ "$wt_after" -gt "$wt_before" ] || fail "a returning window must reach the reader again (wait calls $wt_before -> $wt_after)"
 pass "event_wait_or_sleep: an empty window cycle invalidates the verdict, so a returning window re-probes and re-enables"
+
+# --- case 7: a backend:session change closes an open degradation loudly ------
+
+reset_state
+record_live_sentry || fail "could not record a live sentry for the key-change case"
+fm_write_meta "$STATE_DIR/tk12.meta" "window=default:wG:pQ" "backend=herdr" "kind=strike"
+# shellcheck disable=SC2034 # Read by the sourced sentry's event-wait splice.
+EVENT_CAP_FAIL_MAX=1
+# shellcheck disable=SC2034 # Read by the sourced sentry's event-wait splice.
+EVENT_CAP_RETRY_BASE_SECS=60
+# shellcheck disable=SC2034 # Read by the sourced sentry's event-wait splice.
+EVENT_CAP_RETRY_MAX_SECS=60
+# shellcheck disable=SC2329 # Runtime overrides called by the isolated sentry.
+fm_backend_events_capable() { return 0; }
+# shellcheck disable=SC2329 # Runtime overrides called by the isolated sentry.
+fm_backend_wait_transition() { printf 'cannot connect to the default socket\n' >&2; return 2; }
+: > "$TMP/ev.err"
+run_events "$TMP/ev.err" 1
+[ -e "$EVENT_RECORD" ] || fail "the key-change case must first reach the degraded state"
+fm_write_meta "$STATE_DIR/tk12.meta" "window=other:wG:pQ" "backend=herdr" "kind=strike"
+# shellcheck disable=SC2329 # Runtime overrides called by the isolated sentry.
+fm_backend_wait_transition() { return 1; }
+event_wait_or_sleep 2>> "$TMP/ev.err"
+[ ! -e "$EVENT_RECORD" ] || fail "a backend:session change must clear the record it closes: $(cat "$EVENT_RECORD")"
+grep -q 'CLOSED' "$TMP/ev.err" || fail "a backend:session change must say CLOSED, not stay silent: $(cat "$TMP/ev.err")"
+grep -q 'RECOVERED' "$TMP/ev.err" && fail "closing a degradation on a key change must not claim a recovery: $(cat "$TMP/ev.err")"
+[ -z "$(run_guard)" ] || fail "a closed degradation must leave the guard surface silent"
+pass "event_wait_or_sleep: a backend:session change closes an open degradation with CLOSED and a concrete reason, never RECOVERED"
 
 # --- case 6: the record and guard line carry no terminal control bytes --------
 

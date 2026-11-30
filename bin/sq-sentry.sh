@@ -244,6 +244,7 @@ case "$EVENT_CAP_RETRY_MAX_SECS" in ''|*[!0-9]*|0) EVENT_CAP_RETRY_MAX_SECS=900 
 # bounded retry while the path is degraded.
 _event_cap_key=""
 _event_cap_ok=0
+_event_cap_confirmed=0    # 1 once a capability probe passed for the current key
 _event_cap_fails=0
 _event_cap_degraded=0     # 1 once the degraded record is published
 _event_cap_since=0        # epoch of the failure that crossed the threshold
@@ -1324,15 +1325,30 @@ event_path_degrade() {
   fm_event_path_record_write "$STATE" "$backend" "$_event_cap_fails" "$reason" "$_event_cap_since"
 }
 
-# event_path_recover <backend> [quiet]: close a degradation episode. Reports
-# the recovery when one was open unless 'quiet' is passed (the path stopped
-# applying at all, which is not a recovery), and always restores a clean state.
+# event_path_recover <backend>: verified recovery - a reader wait or capability
+# re-probe actually worked. Says RECOVERED when a degradation was open.
 event_path_recover() {
-  local backend=$1 mode=${2:-loud}
-  if [ "$_event_cap_degraded" = 1 ] && [ "$mode" != quiet ]; then
-    printf 'sentry: event path RECOVERED - %s usable again after %s consecutive reader failures\n' \
+  local backend=$1
+  if [ "$_event_cap_degraded" = 1 ]; then
+    printf 'sentry: event path RECOVERED - %s usable again after %s consecutive failures\n' \
       "$backend" "$_event_cap_fails" >&2
   fi
+  event_path_clear
+}
+
+# event_path_close <reason>: the path no longer applies (its push window set
+# disappeared or its backend:session key changed). Not a recovery: says CLOSED
+# with the concrete reason when a degradation was open, then clears it.
+event_path_close() {
+  local reason=$1
+  if [ "$_event_cap_degraded" = 1 ]; then
+    printf 'sentry: event path CLOSED - push supervision no longer applies (%s); degradation cleared\n' \
+      "$reason" >&2
+  fi
+  event_path_clear
+}
+
+event_path_clear() {
   [ "$_event_cap_degraded" != 1 ] || fm_event_path_record_clear "$STATE"
   _event_cap_degraded=0
   _event_cap_since=0
@@ -1365,12 +1381,13 @@ event_wait_or_sleep() {
   done < <(recorded_windows)
 
   if [ "${#windows[@]}" -eq 0 ]; then
-    # No push-capable window on this base: the event path does not apply, so a
-    # record left by an earlier cycle would be a stale claim about this unit.
-    # The verdict is dropped too, so a returning window is probed again.
-    event_path_recover tmux quiet
+    # No push-capable window on this base: the event path does not apply. A
+    # degradation left open is closed loudly, and the verdict is dropped so a
+    # returning window is probed again.
+    event_path_close "no push-capable window remains on this base"
     _event_cap_key=""
     _event_cap_ok=0
+    _event_cap_confirmed=0
     _event_cap_fails=0
     sleep "$POLL"
     return
@@ -1378,12 +1395,20 @@ event_wait_or_sleep() {
 
   # Memoized capability verdict (fm_backend_events_capable runs a heavy schema
   # read): it is reset when the backend/session key changes or the window set
-  # disappears, and only a passed probe leaves _event_cap_ok=1.
+  # disappears. A passed probe confirms the path usable (_event_cap_ok=1).
   if [ "$_event_cap_key" != "$first_backend:$first_session" ]; then
+    event_path_close "the push window moved from ${_event_cap_key:-none} to $first_backend:$first_session"
     _event_cap_key="$first_backend:$first_session"
     _event_cap_ok=0
+    _event_cap_confirmed=0
     _event_cap_fails=0
-    event_path_recover "$first_backend" quiet
+  fi
+
+  # A key whose probe never passed stays a silent poll-only memo (2): it is
+  # not reported, and it is not re-read until the key changes.
+  if [ "$_event_cap_ok" = 2 ]; then
+    sleep "$POLL"
+    return
   fi
 
   if [ "$_event_cap_ok" != 1 ]; then
@@ -1396,12 +1421,17 @@ event_wait_or_sleep() {
       sleep "$POLL"
       return
     fi
-    # A failed probe is a reader failure: it counts toward the threshold, and
-    # past it the path is published as degraded with a scheduled retry. Below
-    # the threshold the next cycle probes again, so the path never rests here.
     if fm_backend_events_capable "$first_backend" "$first_session"; then
       _event_cap_ok=1
+      _event_cap_confirmed=1
+    elif [ "$_event_cap_confirmed" != 1 ]; then
+      _event_cap_ok=2
+      sleep "$POLL"
+      return
     else
+      # A confirmed-usable path whose retry probe fails is a reader failure: it
+      # counts toward the threshold, and past it the path is published as
+      # degraded with a scheduled retry.
       _event_cap_fails=$((_event_cap_fails + 1))
       if [ "$_event_cap_fails" -ge "$EVENT_CAP_FAIL_MAX" ]; then
         event_path_degrade "$first_backend" "capability probe failed"

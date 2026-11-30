@@ -268,7 +268,14 @@ The sentry maps the pane back to the task and skips XO endpoints and declared `p
 
 The push path only shortens latency.
 Polling runs every cycle and remains the permanent fallback when protocol 16, the event schema, Python, connection, subscription, or repeated reader execution is unavailable.
-That fallback is never silent: `EVENT_CAP_FAIL_MAX` consecutive reader failures publish the durable degradation record `state/.event-path-degraded` (backend, failure count, the reader's own reason, and when a live sentry last confirmed it), which `bin/sq-guard.sh` reports as a degraded supervision warning rather than an all-clear, while the splice retries on a bounded exponential backoff and clears the record with a reported recovery as soon as a wait succeeds (a capability re-probe that succeeds only re-enables the next wait; a failed capability probe counts toward the same threshold as a reader failure; a new sentry clears any record it inherited at startup) (`bin/sq-supervision-lib.sh` owns the record contract, `bin/sq-sentry.sh` the retry).
+That fallback is never silent: `EVENT_CAP_FAIL_MAX` consecutive reader failures publish the durable degradation record `state/.event-path-degraded` (backend, failure count, the reader's own reason, and when a live sentry last confirmed it), which `bin/sq-guard.sh` reports as a degraded supervision warning rather than an all-clear, while the splice retries on a bounded exponential backoff.
+A verified recovery says RECOVERED and clears the record: a reader wait that returns a working result after a passed capability re-probe.
+A re-probe that passes while degraded only re-arms the reader; if the reader then fails again, the backoff keeps widening rather than resetting.
+A degradation that ends because the path no longer applies (the push-capable window set disappeared, or the backend:session key changed) says CLOSED with that reason and clears the record.
+Only a path whose capability probe has passed for its backend:session key can be reported degraded; a probe that never passed for that key stays silent and poll-only, memoized until the key changes.
+A failed probe on a confirmed path counts toward the same threshold as a reader failure.
+A new sentry clears any record it inherited at startup (`bin/sq-supervision-lib.sh` owns the record contract, `bin/sq-sentry.sh` the retry).
+This supersedes the earlier fail-closed latch that disabled the fast path after consecutive failures with no record.
 There is still one sentry process; the event reader is a bounded child of that sentry.
 
 `tests/sq-backend-herdr-eventwait-smoke.test.sh`, `tests/sq-transition-lib.test.sh`, and `tests/sq-supervision-events.test.sh` cover capability, subscribe-then-reconcile ordering, dedupe, exemptions, polling fallback, and the reported-degraded-then-recovered contract.
