@@ -767,6 +767,80 @@ test_pruned_resolved_hold_satisfies_verify() {
   pass "a resolved hold archived by retention still satisfies verify from the active home's data"
 }
 
+# The inventory can be larger than the retention window itself: a review that resolves
+# more decisions than done_keep keeps leaves some records live and some archived at the
+# same time. Every key must be counted from its own durable record, so the split must
+# never decide whether the completion gate passes.
+test_inventory_larger_than_retained_done_window_completes() {
+  local home origin hold archive live archived n keys
+  home=$(make_home inventory-over-retention)
+  origin=sample-window-review
+  mkdir -p "$home/data/$origin"
+  tasks_in "$home" add "$origin" "Review the sample retention window" --kind recon --repo sample --start >/dev/null \
+    || fail "could not create the retention-window origin"
+  write_origin_meta "$home" "$origin"
+  printf 'done: report complete\n' > "$home/state/$origin.status"
+  printf '# Sample retention window review\n\nFour commander choices were made.\n' > "$home/data/$origin/report.md"
+
+  # The retention window is the fixture's own config, not a --keep flag: four resolved
+  # decisions against done_keep = 2 is exactly the shape that used to deadlock.
+  cat > "$home/.tasks.toml" <<'EOF'
+backend = "markdown"
+
+[markdown]
+path = "data/backlog.md"
+archive = "data/done-archive.md"
+done_keep = 2
+EOF
+
+  keys=()
+  for n in 1 2 3 4; do
+    hold=$(run_decisions "$home" hold "$origin" "topic-$n" \
+      --title "Choose sample topic $n" --reason "commander choice $n pending" --repo sample) \
+      || fail "could not register retention-window hold topic-$n"
+    tasks_in "$home" add "sample-window-route-$n" "Apply sample topic $n" \
+      --kind ship --repo sample --blocked-by "$hold" >/dev/null \
+      || fail "could not create the retention-window dependent for topic-$n"
+    printf 'Topic %s: use option A.\n' "$n" > "$home/window-decision-$n.txt"
+    run_decisions "$home" resolve "$origin" "topic-$n" \
+      --decision-file "$home/window-decision-$n.txt" \
+      --routed-to "sample-window-route-$n" >/dev/null \
+      || fail "could not resolve retention-window hold topic-$n"
+    keys+=("topic-$n")
+  done
+
+  tasks_in "$home" prune >/dev/null \
+    || fail "could not prune the fixture Done section to its retention window"
+  archive="$home/data/done-archive.md"
+  live=$(grep -cE "^- \[x\] $origin-decision-topic-" "$home/data/backlog.md" || true)
+  archived=$(grep -cE "^- \[x\] $origin-decision-topic-" "$archive" || true)
+  [ "$live" = 2 ] && [ "$archived" = 2 ] \
+    || fail "precondition: retention must split 4 resolved decisions into 2 live and 2 archived (live=$live archived=$archived)"
+  assert_grep "- [x] $origin-decision-topic-1 - " "$archive" \
+    "precondition: the oldest resolved decision must be archived"
+  assert_grep "- [x] $origin-decision-topic-4 - " "$home/data/backlog.md" \
+    "precondition: the newest resolved decision must stay live"
+
+  run_decisions "$home" complete "$origin" "${keys[@]}" > "$home/window-complete.out" \
+    || fail "the completion gate refused an inventory larger than the retained Done window"
+  for n in 1 2 3 4; do
+    assert_grep "topic-$n" "$home/window-complete.out" \
+      "the completion inventory must count the resolved key topic-$n"
+  done
+  run_decisions "$home" verify "$origin" >/dev/null \
+    || fail "verify refused an inventory larger than the retained Done window"
+
+  # The pass must come from each key's durable archived record, not from a gate that
+  # stopped checking: emptying the archive has to reopen the archived half only.
+  : > "$archive"
+  if run_decisions "$home" verify "$origin" > "$home/window-emptied.out" 2> "$home/window-emptied.err"; then
+    fail "verify accepted the inventory after the fixture archive was emptied"
+  fi
+  assert_grep "commander decision $origin-decision-topic-1 is absent from" "$home/window-emptied.err" \
+    "the archived half of the inventory must still be verified against its durable record"
+  pass "an inventory larger than the retained Done window completes and verifies from each record"
+}
+
 # Retention can archive the same identity more than once: an out-of-band close lands
 # a marker-less block first, and a later recreated-and-resolved hold lands a second
 # block that carries the resolution. The durable read must not stop at the first.
@@ -969,6 +1043,7 @@ test_resolve_matches_quoted_blocked_by_edges
 test_teardown_refuses_with_open_status_decisions
 test_reconcile_closes_moot_decision_with_evidence
 test_pruned_resolved_hold_satisfies_verify
+test_inventory_larger_than_retained_done_window_completes
 test_resolved_block_after_archived_out_of_band_close_still_verifies
 test_pruned_resolved_hold_reaches_teardown_ordinary_checks
 test_never_registered_decision_still_fails_after_retention
