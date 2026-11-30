@@ -481,4 +481,100 @@ case "$guard_out" in *"$BEL"*) fail "a control byte must never reach the guard l
 [ "$(fm_event_path_clean "$(printf 'a\033b\007c')")" = "abc" ] || fail "the record sanitizer must delete control bytes"
 pass "record sanitizer: escape and control bytes never reach the record or the guard line"
 
+# --- case 8: a window flap never discards a confirmed path's confirmation ------
+
+reset_state
+record_live_sentry || fail "could not record a live sentry for the flap-after-confirmation case"
+fm_write_meta "$STATE_DIR/tk13.meta" "window=default:wG:pQ" "backend=herdr" "kind=strike"
+# shellcheck disable=SC2034 # Read by the sourced sentry's event-wait splice.
+EVENT_CAP_FAIL_MAX=1
+# shellcheck disable=SC2034 # Read by the sourced sentry's event-wait splice.
+EVENT_CAP_RETRY_BASE_SECS=1
+# shellcheck disable=SC2034 # Read by the sourced sentry's event-wait splice.
+EVENT_CAP_RETRY_MAX_SECS=1
+PROBE_OK=1
+PROBE_CALLS=0
+# shellcheck disable=SC2329 # Runtime overrides called by the isolated sentry.
+fm_backend_events_capable() { PROBE_CALLS=$((PROBE_CALLS + 1)); [ "$PROBE_OK" = 1 ]; }
+# shellcheck disable=SC2329 # Runtime overrides called by the isolated sentry.
+fm_backend_wait_transition() { printf 'WT\n' >> "$TMP/wtcalls"; return 1; }
+: > "$TMP/wtcalls"
+: > "$TMP/ev.err"
+event_wait_or_sleep 2>> "$TMP/ev.err"
+[ "$PROBE_CALLS" = 1 ] || fail "the confirming probe must run once, got $PROBE_CALLS"
+rm -f "$STATE_DIR/tk13.meta"
+event_wait_or_sleep 2>> "$TMP/ev.err"
+fm_write_meta "$STATE_DIR/tk13.meta" "window=default:wG:pQ" "backend=herdr" "kind=strike"
+PROBE_OK=0
+event_wait_or_sleep 2>> "$TMP/ev.err"
+[ "$PROBE_CALLS" = 2 ] || fail "a returning window must re-probe once, got $PROBE_CALLS"
+[ -e "$EVENT_RECORD" ] || fail "a confirmed path whose returning probe fails at the threshold must publish the degradation record"
+grep -q '^failures=1$' "$EVENT_RECORD" || fail "the record must carry the probe failure count: $(cat "$EVENT_RECORD")"
+grep -qF 'capability probe failed' "$EVENT_RECORD" || fail "the record must name the probe failure as its reason: $(cat "$EVENT_RECORD")"
+case "$(run_guard)" in
+  *'DEGRADED'*) : ;;
+  *) fail "a confirmed path degraded after a window flap must show DEGRADED on the guard surface" ;;
+esac
+pass "event_wait_or_sleep: a confirmed path keeps its confirmation across a window flap, so its failing returning probe degrades visibly"
+
+reset_state
+record_live_sentry || fail "could not record a live sentry for the flap retry case"
+fm_write_meta "$STATE_DIR/tk14.meta" "window=default:wG:pQ" "backend=herdr" "kind=strike"
+# shellcheck disable=SC2034 # Read by the sourced sentry's event-wait splice.
+EVENT_CAP_FAIL_MAX=2
+# shellcheck disable=SC2034 # Read by the sourced sentry's event-wait splice.
+EVENT_CAP_RETRY_BASE_SECS=1
+# shellcheck disable=SC2034 # Read by the sourced sentry's event-wait splice.
+EVENT_CAP_RETRY_MAX_SECS=1
+PROBE_OK=1
+PROBE_CALLS=0
+# shellcheck disable=SC2329 # Runtime overrides called by the isolated sentry.
+fm_backend_events_capable() { PROBE_CALLS=$((PROBE_CALLS + 1)); [ "$PROBE_OK" = 1 ]; }
+# shellcheck disable=SC2329 # Runtime overrides called by the isolated sentry.
+fm_backend_wait_transition() { printf 'WT\n' >> "$TMP/wtcalls"; return 1; }
+: > "$TMP/wtcalls"
+: > "$TMP/ev.err"
+event_wait_or_sleep 2>> "$TMP/ev.err"
+rm -f "$STATE_DIR/tk14.meta"
+event_wait_or_sleep 2>> "$TMP/ev.err"
+fm_write_meta "$STATE_DIR/tk14.meta" "window=default:wG:pQ" "backend=herdr" "kind=strike"
+PROBE_OK=0
+event_wait_or_sleep 2>> "$TMP/ev.err"
+[ ! -e "$EVENT_RECORD" ] || fail "one failed returning probe below the threshold must stay silent: $(cat "$EVENT_RECORD")"
+calls_before=$PROBE_CALLS
+event_wait_or_sleep 2>> "$TMP/ev.err"
+[ "$PROBE_CALLS" = "$calls_before" ] || fail "no probe may run inside the retry window after a failed returning probe"
+command sleep 1.2
+event_wait_or_sleep 2>> "$TMP/ev.err"
+[ "$PROBE_CALLS" -gt "$calls_before" ] || fail "a failed returning probe must be retried after the backoff window"
+grep -q '^failures=2$' "$EVENT_RECORD" || fail "the retried probe failure must cross the threshold on the confirmed path: $(cat "$EVENT_RECORD" 2>/dev/null || echo 'no record')"
+pass "event_wait_or_sleep: a failed returning probe on a confirmed path retries on the backoff and degrades once the threshold is crossed"
+
+reset_state
+record_live_sentry || fail "could not record a live sentry for the never-confirmed flap case"
+fm_write_meta "$STATE_DIR/tk15.meta" "window=default:wG:pQ" "backend=herdr" "kind=strike"
+# shellcheck disable=SC2034 # Read by the sourced sentry's event-wait splice.
+EVENT_CAP_FAIL_MAX=1
+# shellcheck disable=SC2034 # Read by the sourced sentry's event-wait splice.
+EVENT_CAP_RETRY_BASE_SECS=60
+# shellcheck disable=SC2034 # Read by the sourced sentry's event-wait splice.
+EVENT_CAP_RETRY_MAX_SECS=60
+PROBE_CALLS=0
+# shellcheck disable=SC2329 # Runtime overrides called by the isolated sentry.
+fm_backend_events_capable() { PROBE_CALLS=$((PROBE_CALLS + 1)); return 1; }
+# shellcheck disable=SC2329 # Runtime overrides called by the isolated sentry.
+fm_backend_wait_transition() { printf 'WT\n' >> "$TMP/wtcalls"; return 1; }
+: > "$TMP/wtcalls"
+: > "$TMP/ev.err"
+event_wait_or_sleep 2>> "$TMP/ev.err"
+rm -f "$STATE_DIR/tk15.meta"
+event_wait_or_sleep 2>> "$TMP/ev.err"
+fm_write_meta "$STATE_DIR/tk15.meta" "window=default:wG:pQ" "backend=herdr" "kind=strike"
+event_wait_or_sleep 2>> "$TMP/ev.err"
+[ "$PROBE_CALLS" = 2 ] || fail "a returning window must re-probe a never-confirmed backend, got $PROBE_CALLS"
+[ ! -e "$EVENT_RECORD" ] || fail "a never-confirmed backend must stay silent across a window flap: $(cat "$EVENT_RECORD")"
+[ -z "$(run_guard)" ] || fail "a never-confirmed backend must raise no guard alarm across a window flap"
+[ ! -s "$TMP/wtcalls" ] || fail "a probe that never passed must not reach the reader"
+pass "event_wait_or_sleep: a never-confirmed backend stays silent across a window flap"
+
 echo "# sq-supervision-events.test.sh: all assertions passed"
