@@ -45,8 +45,21 @@
 #   blocked backend contract. Default tmux spawns do not write backend= to meta;
 #   absent backend= means tmux. cmux does not support --xo spawns yet.
 #   A backend spawn refusal (missing dependency, version gate, unauthenticated
-#   socket, or unsupported XO mode) is terminal for that selected backend;
-#   callers must surface it instead of silently retrying another backend.
+#   socket, unsupported XO mode, or no available workspace) is terminal for that
+#   selected backend. That contract is enforced here, not left to the caller:
+#   the refused spawn writes a durable record (state/.backend-refusal, owned by
+#   bin/sq-backend.sh's record helpers) naming the backend, the refusal text and
+#   the next action, and every later dispatch of the base REFUSES any other
+#   backend while that record stands, so neither an automatic retry nor a
+#   hand-passed --backend can quietly take the refused backend's place. The
+#   record clears only when a spawn on the recorded backend succeeds or when
+#   config/backend/SQUAD_BACKEND stops selecting it - changing the configured
+#   backend is the deliberate, auditable way to move a base, and there is no
+#   separate override knob. A per-task --backend that diverges from the
+#   configured backend stays legal under current authority for that exact task,
+#   and it is never silent: it prints a notice naming both backends and records
+#   backend_diverged_from=<configured> in the task's meta, so the unit's own
+#   state shows every divergence.
 #   --account <label> selects one of the commander's registered Claude
 #   accounts (config/claude-accounts; bin/sq-claude-account.sh owns lookup and
 #   verification) so an operator can move off an account that hit its session
@@ -687,6 +700,123 @@ if [ "$KIND" = xo ]; then
   [ "$remote_spawn_rc" -eq 3 ] || exit "$remote_spawn_rc"
 fi
 
+# A capture window is the span in which a failure is the BACKEND's refusal: the
+# preflight around validate-and-source, and endpoint creation. stderr is mirrored
+# live through a tee into a bounded file while a window is open, so the refused
+# dispatch can record the exact text the adapter refused with. ARMED records
+# whether a window is open right now; a failure between windows is the task's own
+# setup and never a refusal.
+SPAWN_BACKEND_CAPTURE_ACTIVE=0
+SPAWN_BACKEND_CAPTURE_ARMED=0
+SPAWN_BACKEND_CAPTURE_LOG=
+SPAWN_BACKEND_CAPTURE_TEE_PID=
+
+spawn_backend_refusal_capture_begin() {
+  local log
+  [ "$KIND" = xo ] && return 0
+  log=$(mktemp "${TMPDIR:-/tmp}/sq-spawn-backend.XXXXXX") || return 0
+  SPAWN_BACKEND_CAPTURE_LOG=$log
+  # Keep the caller's stderr on a private descriptor: the tee writes there, and
+  # closing fd 2 is what ends the capture deterministically (see the close).
+  exec 3>&2
+  exec 2> >(tee -a "$log" >&3)
+  SPAWN_BACKEND_CAPTURE_TEE_PID=$!
+  SPAWN_BACKEND_CAPTURE_ACTIVE=1
+  SPAWN_BACKEND_CAPTURE_ARMED=1
+}
+
+spawn_backend_refusal_capture_close() {
+  [ "$SPAWN_BACKEND_CAPTURE_ACTIVE" = 1 ] || return 0
+  SPAWN_BACKEND_CAPTURE_ACTIVE=0
+  # Closing this shell's stderr gives the tee its EOF; waiting for it before
+  # reading guarantees the recorded refusal text is complete.
+  exec 2>&-
+  [ -z "$SPAWN_BACKEND_CAPTURE_TEE_PID" ] || wait "$SPAWN_BACKEND_CAPTURE_TEE_PID" 2>/dev/null || true
+  SPAWN_BACKEND_CAPTURE_TEE_PID=
+  exec 2>&3
+  exec 3>&-
+}
+
+# Leaving a capture window normally disarms it: only a failure that happens
+# while the window is still open is the backend's own refusal.
+spawn_backend_refusal_capture_end() {
+  spawn_backend_refusal_capture_close
+  SPAWN_BACKEND_CAPTURE_ARMED=0
+}
+
+# spawn_backend_refusal_settle: turn a finished dispatch into the durable
+# record. Called last in the EXIT trap, after every cleanup warning, because it
+# consumes the captured stderr.
+spawn_backend_refusal_settle() {  # <exit-status>
+  local status=$1 log reason line armed
+  armed=$SPAWN_BACKEND_CAPTURE_ARMED
+  SPAWN_BACKEND_CAPTURE_ARMED=0
+  spawn_backend_refusal_capture_close
+  log=$SPAWN_BACKEND_CAPTURE_LOG
+  SPAWN_BACKEND_CAPTURE_LOG=
+  if [ "$status" -eq 0 ]; then
+    [ -z "$log" ] || rm -f "$log"
+    # The configured backend is serving again, so the refusal is over. Anything
+    # that never reached a resolved backend (a remote XO route, an early usage
+    # exit) says nothing about the record and leaves it alone.
+    if [ -n "${BACKEND:-}" ] && [ "${BACKEND_CONFIGURED:-}" = "$BACKEND" ]; then
+      fm_backend_refusal_clear
+    fi
+    return 0
+  fi
+  # Only a failure INSIDE a capture window is a backend refusal: everything
+  # between the windows belongs to the task's own setup. A divergent spawn's
+  # failure says nothing about the configured backend either.
+  if [ "$armed" != 1 ] \
+     || [ -z "${BACKEND:-}" ] \
+     || [ "${BACKEND_CONFIGURED:-}" != "$BACKEND" ]; then
+    [ -z "$log" ] || rm -f "$log"
+    return 0
+  fi
+  reason=
+  if [ -n "$log" ] && [ -f "$log" ]; then
+    while IFS= read -r line; do
+      case "$line" in
+        error:*) reason="${reason}${reason:+$'\n'}$line" ;;
+      esac
+    done < "$log"
+    if [ -z "$reason" ]; then
+      reason=$(grep -v '^[[:space:]]*$' "$log" | grep -v '^warning:' | tail -n 3 || true)
+    fi
+    rm -f "$log"
+    # One line per distinct refusal, in arrival order, so a poll that repeats the
+    # same refusal cannot bury it in copies.
+    reason=$(printf '%s\n' "$reason" | awk 'NF && !seen[$0]++' | tail -n 5)
+  fi
+  [ -n "$reason" ] || reason="backend=${BACKEND:-unknown} refused the dispatch without a captured message"
+  fm_backend_refusal_write "${BACKEND:-unknown}" "$reason" || true
+  echo "error: backend=${BACKEND:-unknown} refused this dispatch; the refusal is recorded in $(fm_backend_refusal_path) and no other backend will be tried" >&2
+  echo "error: refusal: $(printf '%s' "$reason" | tr '\n' ' ')" >&2
+  echo "error: next action: $(fm_backend_refusal_next_action "${BACKEND:-unknown}")" >&2
+}
+
+# spawn_backend_refusal_guard: a refused configured backend stays refused until
+# it succeeds or the configuration stops selecting it, so nothing can quietly
+# take its place. A record naming a backend the base no longer configures is
+# stale and clears here.
+spawn_backend_refusal_guard() {
+  local recorded reason next
+  recorded=$(fm_backend_refusal_field backend)
+  [ -n "$recorded" ] || return 0
+  if [ "${BACKEND_CONFIGURED:-}" != "$recorded" ]; then
+    fm_backend_refusal_clear
+    return 0
+  fi
+  [ "$BACKEND" != "$recorded" ] || return 0
+  reason=$(fm_backend_refusal_reasons)
+  next=$(fm_backend_refusal_field next_action)
+  echo "error: backend=$recorded refused the last dispatch, so it is still the backend of record; refusing to spawn on backend=$BACKEND" >&2
+  echo "error: refusal: ${reason:-unrecorded}" >&2
+  echo "error: next action: ${next:-fix the $recorded refusal}" >&2
+  echo "error: the refusal record is $(fm_backend_refusal_path); it clears when a $recorded spawn succeeds or config/backend stops selecting $recorded" >&2
+  exit 1
+}
+
 # Backend selection (data/sq-backend-design-d7): explicit --backend, else
 # SQUAD_BACKEND env, else config/backend, else runtime auto-detection, else
 # default tmux (fm_backend_name). fm_backend_validate_spawn refuses unknown or
@@ -699,6 +829,26 @@ if [ "$BACKEND_SET" -eq 1 ]; then
 else
   BACKEND=$(fm_backend_name)
 fi
+# A per-task override is measured against what this base explicitly configured,
+# never against the runtime-resolved default: an absent configuration has
+# nothing to diverge from.
+BACKEND_CONFIGURED=$(fm_backend_configured)
+BACKEND_DIVERGED_FROM=
+if [ -n "$BACKEND_CONFIGURED" ] && [ "$BACKEND" != "$BACKEND_CONFIGURED" ]; then
+  BACKEND_DIVERGED_FROM=$BACKEND_CONFIGURED
+fi
+# A backend refusal is durable and terminal for its dispatch; every later
+# dispatch of this base honours it instead of substituting another backend.
+# An XO launch is out of scope: a remote XO runs only on its own route, so it is
+# never the substitution this guard exists to stop.
+[ "$KIND" = xo ] || spawn_backend_refusal_guard
+# A divergent per-task backend stays legal only under current authority for that
+# exact task, and it is never silent: the notice names both backends and the
+# task's record carries the divergence, so the unit's own state shows it.
+if [ -n "$BACKEND_DIVERGED_FROM" ]; then
+  echo "NOTICE: backend=$BACKEND diverges from the configured backend=$BACKEND_DIVERGED_FROM; this is a per-task override, legal only under current authority for this exact task, and the divergence is recorded with the task" >&2
+fi
+spawn_backend_refusal_capture_begin
 fm_backend_validate_spawn "$BACKEND" || exit 1
 fm_backend_source "$BACKEND" || exit 1
 if [ "$BACKEND" = orca ] && [ "$KIND" = xo ]; then
@@ -722,6 +872,9 @@ if [ "$BACKEND" = orca ]; then
   fm_backend_orca_runtime_check || exit 1
   ORCA_HOST_WORKSPACE_ID=$(fm_backend_orca_host_workspace "$SQUAD_BASE") || exit 1
 fi
+# Preflight ends here: everything after this point that can still refuse is the
+# task's own setup, not the backend's.
+spawn_backend_refusal_capture_end
 ORCA_ABORT_CLEANUP=0
 ORCA_WORKTREE_ID=
 ORCA_TERMINAL=
@@ -855,6 +1008,8 @@ spawn_abort_cleanup() {
     CONFIG_INHERIT_LOCK_HELD=0
     fm_lock_release "$CONFIG_INHERIT_LOCK" || true
   fi
+  # Last, because it consumes the captured stderr and restores the caller's own.
+  spawn_backend_refusal_settle "$status" || true
   return "$status"
 }
 trap spawn_abort_cleanup EXIT
@@ -898,6 +1053,12 @@ if [ "${#POS[@]}" -gt 0 ] && [ "${POS[0]}" != "$idpart" ] && case "$idpart" in *
     echo "error: config/crew-dispatch.json is active - pass an explicit harness resolved from the dispatch rules (the consultation backstop, so the rules are never silently skipped)." >&2
     exit 1
   fi
+  # A batch coordinator only re-execs this script once per task; each child owns
+  # its own backend refusal record, so the coordinator records nothing itself.
+  spawn_backend_refusal_capture_end
+  [ -z "$SPAWN_BACKEND_CAPTURE_LOG" ] || rm -f "$SPAWN_BACKEND_CAPTURE_LOG"
+  SPAWN_BACKEND_CAPTURE_LOG=
+  BACKEND_CONFIGURED=
   if [ "$DECISION_PROFILE_SET" -eq 1 ] || [ "$DECISION_REASON_SET" -eq 1 ] || [ "$QUOTA_SET" -eq 1 ]; then
     echo "error: --decision-profile, --decision-reason and --quota-summary are per task; spawn each pair singly to set its decision" >&2
     exit 1
@@ -2071,6 +2232,9 @@ relaunch_resume_refusal() {
 
 prepare_relaunch_execution || exit 1
 
+# Endpoint creation is the backend's own act, so this window is where a
+# configured backend's refusal text is captured for the durable record.
+spawn_backend_refusal_capture_begin
 W="sq-$ID"
 case "$BACKEND" in
   tmux)
@@ -2359,6 +2523,7 @@ EOF
     T="$ORCA_TERMINAL"
     ;;
 esac
+spawn_backend_refusal_capture_end
 if [ "$KIND" = xo ]; then
   SQUAD_INHERITABLE_CONFIG=trace-context \
     propagate_inheritable_config "$CONFIG" "$PROJ_ABS/config" \
@@ -3296,6 +3461,9 @@ META_WINDOW=$T
   # default path's meta stays byte-identical (absent backend= means tmux;
   # data/sq-backend-design-d7's P1 compatibility contract).
   [ "$BACKEND" = tmux ] || echo "backend=$BACKEND"
+  # Written only for a per-task --backend that diverges from the configured
+  # backend, so the divergence is visible in the task's own durable record.
+  [ -z "$BACKEND_DIVERGED_FROM" ] || echo "backend_diverged_from=$BACKEND_DIVERGED_FROM"
   if [ "$BACKEND" = tuios ]; then
     echo "tuios_session=$TUIOS_SES"
     echo "tuios_window_id=$TUIOS_WINDOW_ID"

@@ -36,6 +36,10 @@
 # spawn-capable backend, currently experimental herdr, zellij, orca, cmux, or TUIOS,
 # carries an explicit `backend=` line.
 #
+# A refused configured backend is terminal and never a substitute: the refusal
+# record helpers below make that refusal durable, so a later dispatch cannot
+# quietly take the refused backend's place.
+#
 # Event-source framing (herdr-addendum "Events as the core abstraction"): a
 # backend's supervision surface is conceptually an EVENT SOURCE - it produces
 # task events (status-changed, went-stale, exited) that map onto Squad's
@@ -240,6 +244,31 @@ fm_backend_detect_cmux_app_is_ancestor() {
   return 1
 }
 
+# fm_backend_configured: the backend this base EXPLICITLY configured for new
+# spawns - SQUAD_BACKEND, then the first non-empty line of config/backend - or
+# empty when nothing is explicitly configured. Runtime auto-detection and the
+# tmux default are resolution, never configuration, so they are absent here.
+# This is the single owner of that question: fm_backend_name builds on it, and
+# callers comparing an explicit per-task `--backend` against the configured
+# backend (sq-spawn.sh's divergence guard and refusal latch) read it here.
+fm_backend_configured() {
+  local line v
+  if [ -n "${SQUAD_BACKEND:-}" ]; then
+    printf '%s' "$SQUAD_BACKEND"
+    return 0
+  fi
+  if [ -f "$SQUAD_BACKEND_CONFIG_DIR/backend" ]; then
+    while IFS= read -r line || [ -n "$line" ]; do
+      v=$(printf '%s' "$line" | tr -d '[:space:]')
+      if [ -n "$v" ]; then
+        printf '%s' "$v"
+        return 0
+      fi
+    done < "$SQUAD_BACKEND_CONFIG_DIR/backend"
+  fi
+  printf ''
+}
+
 # fm_backend_name: resolve the ACTIVE backend for a NEW spawn, absent an
 # explicit per-task override. Precedence: SQUAD_BACKEND env, then config/backend
 # (a single word on its first non-empty line, mirroring config/crew-harness),
@@ -254,19 +283,11 @@ fm_backend_detect_cmux_app_is_ancestor() {
 # ancestry, after the claude wrapper stripped CMUX_WORKSPACE_ID) is visibly
 # distinct from the primary-marker case.
 fm_backend_name() {
-  local line v detected marker
-  if [ -n "${SQUAD_BACKEND:-}" ]; then
-    printf '%s' "$SQUAD_BACKEND"
+  local v detected marker
+  v=$(fm_backend_configured)
+  if [ -n "$v" ]; then
+    printf '%s' "$v"
     return 0
-  fi
-  if [ -f "$SQUAD_BACKEND_CONFIG_DIR/backend" ]; then
-    while IFS= read -r line || [ -n "$line" ]; do
-      v=$(printf '%s' "$line" | tr -d '[:space:]')
-      if [ -n "$v" ]; then
-        printf '%s' "$v"
-        return 0
-      fi
-    done < "$SQUAD_BACKEND_CONFIG_DIR/backend"
   fi
   # Called directly (not in a command substitution) so the detect signal
   # globals survive into the notice below.
@@ -287,6 +308,80 @@ fm_backend_name() {
     return 0
   fi
   printf 'tmux'
+}
+
+# --- configured-backend refusal record --------------------------------------
+#
+# A backend refusal is a blocker, never a substitute (AGENTS.md section 4): the
+# refused backend stays the backend of record and no other backend may take the
+# mission instead. This record is that refusal made durable, so the refusal
+# survives the dispatch's own process and the unit's state shows it.
+#
+# It is written by the refused spawn (bin/sq-spawn.sh), read by every later
+# dispatch of the same base, and cleared by the two events that genuinely end
+# the refusal: a successful spawn on the recorded backend, or a configuration
+# change that stops selecting it. There is deliberately no separate override
+# knob - a commander who wants a different backend changes config/backend, and
+# that change is itself the auditable act.
+#
+# Layout is the ordinary `key=value` line format every Squad record uses:
+#   backend=<name that refused>
+#   at=<UTC timestamp of the refusal>
+#   reason=<one line of the refusal, repeatable>
+#   next_action=<what clears it>
+
+fm_backend_refusal_path() {
+  printf '%s/.backend-refusal' "$SQUAD_BACKEND_STATE_DIR"
+}
+
+fm_backend_refusal_field() {  # <key> -> last recorded value, or empty
+  fm_meta_get "$(fm_backend_refusal_path)" "$1"
+}
+
+fm_backend_refusal_reasons() {  # -> every recorded refusal line, joined by ' | '
+  local path line out=
+  path=$(fm_backend_refusal_path)
+  [ -f "$path" ] || return 0
+  while IFS= read -r line; do
+    case "$line" in
+      reason=*) out="${out}${out:+ | }${line#reason=}" ;;
+    esac
+  done < "$path"
+  printf '%s' "$out"
+}
+
+fm_backend_refusal_next_action() {  # <backend>
+  case "$1" in
+    tuios)
+      printf '%s' 'free a TUIOS workspace and re-run the dispatch: merge and tear down a delivered task holding one, or add an empty workspace to the configured session; a different backend is never a substitute'
+      ;;
+    *)
+      printf '%s' "clear the $1 refusal named above, then re-run the dispatch; a different backend is never a substitute"
+      ;;
+  esac
+}
+
+fm_backend_refusal_write() {  # <backend> <reason, one or more lines>
+  local backend=$1 reason=$2 path tmp line
+  path=$(fm_backend_refusal_path)
+  mkdir -p "$(dirname "$path")" || return 1
+  tmp="$path.tmp.$$"
+  {
+    printf 'backend=%s\n' "$backend"
+    printf 'at=%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+    while IFS= read -r line; do
+      [ -n "$line" ] || continue
+      printf 'reason=%s\n' "$line"
+    done <<EOF
+$reason
+EOF
+    printf 'next_action=%s\n' "$(fm_backend_refusal_next_action "$backend")"
+  } > "$tmp" || { rm -f "$tmp"; return 1; }
+  mv "$tmp" "$path" || { rm -f "$tmp"; return 1; }
+}
+
+fm_backend_refusal_clear() {
+  rm -f "$(fm_backend_refusal_path)"
 }
 
 # fm_backend_validate: refuse an unknown backend LOUDLY. Silent on success.
