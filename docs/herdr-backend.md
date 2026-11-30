@@ -274,7 +274,8 @@ A re-probe that passes while degraded only re-arms the reader; if the reader the
 A degradation that ends because the path no longer applies (the push-capable window set disappeared, or the backend:session key changed) says CLOSED with that reason and clears the record. A window set that disappears keeps the path's confirmation for its backend:session, so the returning window re-probes and a failure on that confirmed path still counts toward the threshold; only a backend:session change discards the confirmation.
 Only a path whose capability probe has passed for its backend:session key can be reported degraded; a probe that never passed for that key stays silent and poll-only, and is retried on the same bounded backoff (no probe inside the window) until it passes or the key changes.
 A failed probe on a confirmed path counts toward the same threshold as a reader failure.
-A new sentry clears any record it inherited at startup (`bin/sq-supervision-lib.sh` owns the record contract, `bin/sq-sentry.sh` the retry).
+Confirmation is persisted per backend:session in `state/.event-path-confirmed`, so a sentry that restarts keeps it. A new sentry carries an inherited degradation forward: it keeps the record, says DEGRADED, and re-probes at once, so a path that is still down stays visible and a recovery says RECOVERED (`bin/sq-supervision-lib.sh` owns the record and confirmation contract, `bin/sq-sentry.sh` the retry).
+The guard prints the degraded line only while the sentry supervision verdict is healthy; when the sentry is down, the sentry-down banner owns the report and the degraded line is suppressed.
 This supersedes the earlier fail-closed latch that disabled the fast path after consecutive failures with no record.
 There is still one sentry process; the event reader is a bounded child of that sentry.
 

@@ -129,6 +129,31 @@ fm_event_path_clean() {
   printf '%s' "$1" | tr '\t\r\n' '   ' | tr -d '[:cntrl:]' | cut -c1-400
 }
 
+# state/.event-path-confirmed holds the backend:session key whose capability
+# probe last passed. Confirmation belongs to that key, not to one sentry
+# process, so a restarted sentry honours it.
+EVENT_PATH_CONFIRMED_NAME=.event-path-confirmed
+
+# fm_event_path_confirmed_read <state-dir>: print the confirmed key, or nothing.
+fm_event_path_confirmed_read() {
+  local file key=""
+  file="$1/$EVENT_PATH_CONFIRMED_NAME"
+  [ -e "$file" ] || return 0
+  IFS= read -r key < "$file" 2>/dev/null || true
+  printf '%s' "$key"
+}
+
+# fm_event_path_confirmed_write <state-dir> <backend:session>: record the key a
+# capability probe just passed for. Always returns 0.
+fm_event_path_confirmed_write() {
+  local state=$1 key=$2 file tmp
+  file="$state/$EVENT_PATH_CONFIRMED_NAME"
+  tmp="$file.tmp.$$"
+  printf '%s\n' "$(fm_event_path_clean "$key")" > "$tmp" 2>/dev/null && mv -f "$tmp" "$file" 2>/dev/null
+  rm -f "$tmp" 2>/dev/null || true
+  return 0
+}
+
 # fm_event_path_record_clear <state-dir>: drop the record and its abandoned
 # temp files. Always returns 0.
 fm_event_path_record_clear() {
@@ -185,11 +210,11 @@ fm_event_path_degraded_desc() {
   reason=$(fm_event_path_clean "${EVENT_PATH_REASON:-reason unrecorded}")
   if [ -n "$backend" ]; then
     # shellcheck disable=SC2034 # Read by callers (sq-guard.sh) after sourcing.
-    SQUAD_EVENT_PATH_DESC=$(printf 'the %s event path is disabled after %s consecutive reader failures (%s); the sentry is polling and retrying' \
+    SQUAD_EVENT_PATH_DESC=$(printf 'the %s event path is disabled after %s consecutive reader failures (%s); polling only until it recovers' \
       "$backend" "$EVENT_PATH_FAILURES" "$reason")
   else
     # shellcheck disable=SC2034 # Read by callers (sq-guard.sh) after sourcing.
-    SQUAD_EVENT_PATH_DESC=$(printf 'the event path is disabled after %s consecutive reader failures (%s); the sentry is polling and retrying' \
+    SQUAD_EVENT_PATH_DESC=$(printf 'the event path is disabled after %s consecutive reader failures (%s); polling only until it recovers' \
       "$EVENT_PATH_FAILURES" "$reason")
   fi
   return 0

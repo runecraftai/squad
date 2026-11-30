@@ -1360,6 +1360,34 @@ event_path_clear() {
   return 0
 }
 
+# event_path_restore: a sentry starting over a degradation it did not publish
+# continues that episode. The inherited path is confirmed by definition (only a
+# confirmed path degrades), so the record stays and the retry runs at once.
+event_path_restore() {
+  local key
+  fm_event_path_record_read "$STATE" || return 0
+  key=$(fm_event_path_confirmed_read "$STATE")
+  if [ -z "$key" ]; then
+    printf 'sentry: event path CLOSED - inherited degradation of %s has no confirmed backend:session; cleared at startup\n' \
+      "$EVENT_PATH_BACKEND" >&2
+    fm_event_path_record_clear "$STATE"
+    return 0
+  fi
+  _event_cap_key=$key
+  _event_cap_confirmed=1
+  _event_cap_degraded=1
+  _event_cap_fails=$EVENT_PATH_FAILURES
+  _event_cap_since=$EVENT_PATH_SINCE
+  _event_cap_reason=$EVENT_PATH_REASON
+  _event_cap_backoff=$EVENT_CAP_RETRY_BASE_SECS
+  _event_cap_retry_at=0
+  printf 'sentry: event path DEGRADED - %s carried over from the previous sentry after %s consecutive reader failures (%s); retrying now\n' \
+    "$EVENT_PATH_BACKEND" "$EVENT_PATH_FAILURES" "$EVENT_PATH_REASON" >&2
+  fm_event_path_record_write "$STATE" "$EVENT_PATH_BACKEND" "$EVENT_PATH_FAILURES" \
+    "$EVENT_PATH_REASON" "$EVENT_PATH_SINCE"
+  return 0
+}
+
 # event_cap_schedule_retry: a failed probe that does not degrade the path waits
 # on the same bounded backoff as a degradation, with no probe inside the window.
 event_cap_schedule_retry() {
@@ -1416,6 +1444,9 @@ event_wait_or_sleep() {
     _event_cap_key="$first_backend:$first_session"
     _event_cap_ok=0
     _event_cap_confirmed=0
+    if [ "$(fm_event_path_confirmed_read "$STATE")" = "$_event_cap_key" ]; then
+      _event_cap_confirmed=1
+    fi
     _event_cap_fails=0
   fi
 
@@ -1436,6 +1467,7 @@ event_wait_or_sleep() {
       _event_cap_ok=1
       _event_cap_confirmed=1
       _event_cap_fails=0
+      fm_event_path_confirmed_write "$STATE" "$first_backend:$first_session"
     else
       # A failed probe on a confirmed path is a reader failure: it counts toward
       # the threshold and degrades visibly past it. Every failed probe schedules
@@ -1554,9 +1586,7 @@ printf '%s\n' "$SQUAD_WATCH_DELIVERY_IDENTITY" > "$WATCH_LOCK/pid-identity" 2>/d
 
 [ -e "$STATE/.last-heartbeat" ] || touch "$STATE/.last-heartbeat"
 
-# A degradation record names a live episode of this sentry. Only the lock holder
-# writes it, so one left by a dead predecessor is a stale claim about this unit.
-fm_event_path_record_clear "$STATE"
+event_path_restore
 
 # A merged poll may have queued its terminal wake and then lost the process
 # between receipt publication and fixed-path removal.

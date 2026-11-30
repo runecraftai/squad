@@ -606,4 +606,137 @@ degraded_after=$(grep -c 'event path DEGRADED' "$TMP/ev.err")
   || fail "a passed probe must reset the consecutive count: one reader failure after a pass must not re-degrade the path"
 pass "event_wait_or_sleep: a passed capability probe resets the consecutive reader-failure count"
 
+# --- case 9: a confirmed path reports exactly at the production threshold -----
+
+reset_state
+record_live_sentry || fail "could not record a live sentry for the default-threshold case"
+fm_write_meta "$STATE_DIR/tk17.meta" "window=default:wG:pQ" "backend=herdr" "kind=strike"
+PROBE_OK=1
+PROBE_CALLS=0
+# shellcheck disable=SC2329 # Runtime overrides called by the isolated sentry.
+fm_backend_events_capable() { PROBE_CALLS=$((PROBE_CALLS + 1)); [ "$PROBE_OK" = 1 ]; }
+# shellcheck disable=SC2329 # Runtime overrides called by the isolated sentry.
+fm_backend_wait_transition() { printf 'WT\n' >> "$TMP/wtcalls"; printf 'daemon socket refused\n' >&2; return 2; }
+: > "$TMP/wtcalls"
+: > "$TMP/ev.err"
+event_wait_or_sleep 2>> "$TMP/ev.err"
+event_wait_or_sleep 2>> "$TMP/ev.err"
+[ ! -e "$EVENT_RECORD" ] || fail "two reader failures must stay below the production threshold: $(cat "$EVENT_RECORD")"
+case "$(run_guard)" in
+  *'DEGRADED'*) fail "two reader failures below the production threshold must not raise the guard alarm" ;;
+  *) : ;;
+esac
+event_wait_or_sleep 2>> "$TMP/ev.err"
+grep -q '^failures=3$' "$EVENT_RECORD" || fail "the third reader failure must publish the record at the production threshold: $(cat "$EVENT_RECORD" 2>/dev/null || echo 'no record')"
+case "$(run_guard)" in
+  *'DEGRADED'*) : ;;
+  *) fail "the third reader failure must raise the guard DEGRADED line" ;;
+esac
+pass "event_wait_or_sleep: at the production threshold a confirmed path publishes its record and guard line on the third failure, not before"
+
+# --- case 10: a restarted sentry carries an inherited degradation forward -----
+
+restart_sentry_memory() {
+  _event_cap_key=""
+  _event_cap_ok=0
+  _event_cap_confirmed=0
+  _event_cap_fails=0
+  _event_cap_degraded=0
+  _event_cap_since=0
+  _event_cap_retry_at=0
+  _event_cap_backoff=0
+  _event_cap_reason=""
+}
+
+reset_state
+record_live_sentry || fail "could not record a live sentry for the restart-during-degraded case"
+fm_write_meta "$STATE_DIR/tk18.meta" "window=default:wG:pQ" "backend=herdr" "kind=strike"
+# shellcheck disable=SC2034 # Read by the sourced sentry's event-wait splice.
+EVENT_CAP_FAIL_MAX=1
+# shellcheck disable=SC2034 # Read by the sourced sentry's event-wait splice.
+EVENT_CAP_RETRY_BASE_SECS=1
+# shellcheck disable=SC2034 # Read by the sourced sentry's event-wait splice.
+EVENT_CAP_RETRY_MAX_SECS=1
+PROBE_OK=1
+PROBE_CALLS=0
+# shellcheck disable=SC2329 # Runtime overrides called by the isolated sentry.
+fm_backend_events_capable() { PROBE_CALLS=$((PROBE_CALLS + 1)); [ "$PROBE_OK" = 1 ]; }
+# shellcheck disable=SC2329 # Runtime overrides called by the isolated sentry.
+fm_backend_wait_transition() { printf 'WT\n' >> "$TMP/wtcalls"; return 2; }
+: > "$TMP/wtcalls"
+: > "$TMP/ev.err"
+run_events "$TMP/ev.err" 1
+[ -e "$EVENT_RECORD" ] || fail "the restart case must first reach the degraded state"
+restart_sentry_memory
+PROBE_OK=0
+PROBE_CALLS=0
+: > "$TMP/ev.err"
+event_path_restore
+[ -e "$EVENT_RECORD" ] || fail "a restarted sentry must carry the inherited degradation record forward, not clear it"
+if grep -q 'CLOSED' "$TMP/ev.err"; then
+  fail "restarting over a degradation must not close it: $(cat "$TMP/ev.err")"
+fi
+event_wait_or_sleep 2>> "$TMP/ev.err"
+[ "$PROBE_CALLS" = 1 ] || fail "a restarted degraded path must re-probe at once, got $PROBE_CALLS"
+[ -e "$EVENT_RECORD" ] || fail "a restarted degraded path whose probe keeps failing must keep its record"
+grep -q '^failures=2$' "$EVENT_RECORD" || fail "the restarted failing probe must count toward the threshold: $(cat "$EVENT_RECORD")"
+grep -qF 'capability probe failed' "$EVENT_RECORD" || fail "the restarted failing probe must name its reason: $(cat "$EVENT_RECORD")"
+case "$(run_guard)" in
+  *'DEGRADED'*) : ;;
+  *) fail "a restarted degraded path whose probe keeps failing must show DEGRADED on the guard surface" ;;
+esac
+pass "event_wait_or_sleep: a restarted sentry carries an inherited degradation forward, re-probes at once, and keeps it visible while the probe fails"
+
+# --- case 11: a persisted confirmation survives a restart; a failing probe degrades visibly
+
+reset_state
+record_live_sentry || fail "could not record a live sentry for the restart-confirmation case"
+fm_write_meta "$STATE_DIR/tk19.meta" "window=default:wG:pQ" "backend=herdr" "kind=strike"
+PROBE_OK=1
+PROBE_CALLS=0
+# shellcheck disable=SC2329 # Runtime overrides called by the isolated sentry.
+fm_backend_events_capable() { PROBE_CALLS=$((PROBE_CALLS + 1)); [ "$PROBE_OK" = 1 ]; }
+# shellcheck disable=SC2329 # Runtime overrides called by the isolated sentry.
+fm_backend_wait_transition() { printf 'WT\n' >> "$TMP/wtcalls"; return 1; }
+: > "$TMP/wtcalls"
+: > "$TMP/ev.err"
+event_wait_or_sleep 2>> "$TMP/ev.err"
+restart_sentry_memory
+event_path_restore
+[ ! -e "$EVENT_RECORD" ] || fail "a restart without an inherited degradation must not invent a record: $(cat "$EVENT_RECORD")"
+PROBE_OK=0
+PROBE_CALLS=0
+i=0
+while [ "$i" -lt 2 ]; do
+  _event_cap_retry_at=0
+  event_wait_or_sleep 2>> "$TMP/ev.err"
+  [ ! -e "$EVENT_RECORD" ] || fail "a restarted confirmed path must count failures toward the threshold, not degrade early"
+  i=$((i + 1))
+done
+_event_cap_retry_at=0
+event_wait_or_sleep 2>> "$TMP/ev.err"
+[ "$PROBE_CALLS" = 3 ] || fail "a restarted confirmed path must re-probe each retry, got $PROBE_CALLS"
+grep -q '^failures=3$' "$EVENT_RECORD" || fail "a restarted confirmed path must publish the record at the threshold: $(cat "$EVENT_RECORD" 2>/dev/null || echo 'no record')"
+case "$(run_guard)" in
+  *'DEGRADED'*) : ;;
+  *) fail "a restarted confirmed path whose probe keeps failing must show DEGRADED on the guard surface" ;;
+esac
+pass "event_wait_or_sleep: a persisted confirmation survives a sentry restart, so a failing probe degrades visibly instead of staying silent"
+
+# --- case 12: a dead sentry never reports a degraded path as live ------------
+
+reset_state
+fm_write_meta "$STATE_DIR/tk20.meta" "window=default:wG:pQ" "backend=herdr" "kind=strike"
+fm_event_path_record_write "$STATE_DIR" herdr 3 "daemon socket refused" "$(date +%s)"
+guard_out=$(run_guard)
+case "$guard_out" in
+  *'WATCHER DOWN'*) : ;;
+  *) fail "a dead sentry must print the sentry-down report: '$guard_out'" ;;
+esac
+case "$guard_out" in
+  *'supervision DEGRADED'*) fail "a dead sentry must not print a polling-and-retrying degraded line: '$guard_out'" ;;
+  *) : ;;
+esac
+pass "guard: a dead sentry with a fresh record prints the sentry-down report and no degraded line"
+
 echo "# sq-supervision-events.test.sh: all assertions passed"

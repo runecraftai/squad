@@ -233,8 +233,9 @@ fi
 # warning surface, naming the backend, the failure count, and the reason
 # (record contract: bin/sq-supervision-lib.sh's event-path section). Reported
 # every call on purpose - one line, never deduped away, and never a substitute
-# for the sentry-down banner above.
-if fm_event_path_degraded_desc "$STATE" "$GRACE"; then
+# for the sentry-down banner above. Suppressed while supervision is unhealthy:
+# the sentry-down banner owns that report, and the record may outlive its sentry.
+if [ "$sentry_healthy" = true ] && fm_event_path_degraded_desc "$STATE" "$GRACE"; then
   echo "WARNING: supervision DEGRADED - $SQUAD_EVENT_PATH_DESC." >&2
 fi
 
