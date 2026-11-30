@@ -789,8 +789,11 @@ spawn_backend_refusal_settle() {  # <exit-status>
     reason=$(printf '%s\n' "$reason" | awk 'NF && !seen[$0]++' | tail -n 5)
   fi
   [ -n "$reason" ] || reason="backend=${BACKEND:-unknown} refused the dispatch without a captured message"
-  fm_backend_refusal_write "${BACKEND:-unknown}" "$reason" || true
-  echo "error: backend=${BACKEND:-unknown} refused this dispatch; the refusal is recorded in $(fm_backend_refusal_path) and no other backend will be tried" >&2
+  if fm_backend_refusal_write "${BACKEND:-unknown}" "$reason"; then
+    echo "error: backend=${BACKEND:-unknown} refused this dispatch; the refusal is recorded in $(fm_backend_refusal_path) and no other backend will be tried" >&2
+  else
+    echo "error: backend=${BACKEND:-unknown} refused this dispatch, but the refusal could NOT be recorded in $(fm_backend_refusal_path); a later dispatch is not guarded against another backend until the record can be written" >&2
+  fi
   echo "error: refusal: $(printf '%s' "$reason" | tr '\n' ' ')" >&2
   echo "error: next action: $(fm_backend_refusal_next_action "${BACKEND:-unknown}")" >&2
 }
