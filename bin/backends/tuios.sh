@@ -1649,6 +1649,7 @@ fm_backend_tuios_create_task() {  # <session> <task-label> <cwd> -> opaque windo
   id=$("$(fm_backend_tuios_bin)" new-window "$label" --session "$session" --cwd "$cwd" --workspace "$workspace" --no-focus --print-id 2>/dev/null) || {
     rc=$?
     fm_backend_tuios_unname_workspace_if_empty "$session" "$workspace" "$label" >/dev/null 2>&1 || true
+    [ "$rc" -ge 128 ] || rc=1
     return "$rc"
   }
   case "$id" in ''|*[!A-Za-z0-9._@%-]*)

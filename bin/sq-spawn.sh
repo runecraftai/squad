@@ -706,7 +706,7 @@ fi
 
 # A capture window is the span in which a failure is the BACKEND's refusal: the
 # preflight around validate-and-source, and endpoint creation. stderr is mirrored
-# live through a tee into a bounded file while a window is open, so the refused
+# live through a tee into a per-window temp file while a window is open, so the refused
 # dispatch can record the exact text the adapter refused with. ARMED records
 # whether a window is open right now; a failure between windows is the task's own
 # setup and never a refusal.
