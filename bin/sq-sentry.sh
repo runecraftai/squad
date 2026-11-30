@@ -1326,7 +1326,7 @@ event_path_degrade() {
   _event_cap_retry_at=$((now + _event_cap_backoff))
   printf 'sentry: event path DEGRADED - %s disabled after %s consecutive event-path failures (%s); still polling, retrying in %ss\n' \
     "$backend" "$_event_cap_fails" "$reason" "$_event_cap_backoff" >&2
-  fm_event_path_record_write "$STATE" "$backend" "$_event_cap_fails" "$reason" "$_event_cap_since"
+  fm_event_path_record_write "$STATE" "$backend" "$_event_cap_fails" "$reason" "$_event_cap_since" "$_event_cap_key"
 }
 
 # event_path_recover <backend>: verified recovery - a reader wait or capability
@@ -1385,7 +1385,7 @@ event_path_switch_key() {
     _event_cap_retry_at=0
     printf 'sentry: event path DEGRADED - %s is the push target again after %s consecutive event-path failures (%s); retrying now\n' \
       "$new" "$_event_cap_fails" "$_event_cap_reason" >&2
-    fm_event_path_record_write "$STATE" "$backend" "$_event_cap_fails" "$_event_cap_reason" "$_event_cap_since"
+    fm_event_path_record_write "$STATE" "$backend" "$_event_cap_fails" "$_event_cap_reason" "$_event_cap_since" "$new"
   fi
 }
 
@@ -1417,7 +1417,10 @@ event_path_clear() {
 event_path_restore() {
   local key
   fm_event_path_record_read "$STATE" || return 0
-  key=$(fm_event_path_confirmed_read "$STATE" "$EVENT_PATH_BACKEND")
+  key=$EVENT_PATH_KEY
+  if [ -z "$key" ] || [ "${key%%:*}" != "$EVENT_PATH_BACKEND" ]; then
+    key=$(fm_event_path_confirmed_read "$STATE" "$EVENT_PATH_BACKEND")
+  fi
   if [ -z "$key" ]; then
     printf 'sentry: event path CLOSED - inherited degradation of %s has no confirmed backend:session; cleared at startup\n' \
       "$EVENT_PATH_BACKEND" >&2
@@ -1436,7 +1439,7 @@ event_path_restore() {
   printf 'sentry: event path DEGRADED - %s carried over from the previous sentry after %s consecutive event-path failures (%s); retrying now\n' \
     "$EVENT_PATH_BACKEND" "$EVENT_PATH_FAILURES" "$EVENT_PATH_REASON" >&2
   fm_event_path_record_write "$STATE" "$EVENT_PATH_BACKEND" "$EVENT_PATH_FAILURES" \
-    "$EVENT_PATH_REASON" "$EVENT_PATH_SINCE"
+    "$EVENT_PATH_REASON" "$EVENT_PATH_SINCE" "$key"
   return 0
 }
 
@@ -1515,7 +1518,7 @@ event_wait_or_sleep() {
       # take the ordinary poll, with no probe read.
       if [ "$_event_cap_degraded" = 1 ]; then
         fm_event_path_record_write "$STATE" "$first_backend" "$_event_cap_fails" \
-          "$_event_cap_reason" "$_event_cap_since"
+          "$_event_cap_reason" "$_event_cap_since" "$_event_cap_key"
       fi
       sleep "$POLL"
       return

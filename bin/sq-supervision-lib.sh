@@ -99,7 +99,8 @@ fm_supervision_unhealthy() {
 # state, written by bin/sq-sentry.sh and read by the guard and health surfaces.
 #
 # state/.event-path-degraded holds one "key=value" line per field: status
-# (always "degraded"), backend, failures (consecutive event-path failures that
+# (always "degraded"), backend, key (the backend:session whose path degraded, empty
+# for a record written without one), failures (consecutive event-path failures that
 # crossed the threshold), reason (one line, control characters stripped), since
 # (epoch of the failure that crossed it), and checked (epoch a live sentry last
 # confirmed the record). A record older than the grace window is not current:
@@ -107,15 +108,16 @@ fm_supervision_unhealthy() {
 # than a stale path claim.
 EVENT_PATH_RECORD_NAME=.event-path-degraded
 
-# fm_event_path_record_write <state-dir> <backend> <failures> <reason> <since>
+# fm_event_path_record_write <state-dir> <backend> <failures> <reason> <since> [key]
 # Publish (or refresh, keeping <since>) the degradation record. Always returns 0:
 # a reporting failure must never take supervision down with it.
 fm_event_path_record_write() {
-  local state=$1 backend=$2 failures=$3 reason=$4 since=$5 file tmp
+  local state=$1 backend=$2 failures=$3 reason=$4 since=$5 key=${6:-} file tmp
   file="$state/$EVENT_PATH_RECORD_NAME"
   tmp="$file.tmp.$$"
-  printf 'status=degraded\nbackend=%s\nfailures=%s\nreason=%s\nsince=%s\nchecked=%s\n' \
+  printf 'status=degraded\nbackend=%s\nkey=%s\nfailures=%s\nreason=%s\nsince=%s\nchecked=%s\n' \
     "$(fm_event_path_clean "$backend")" \
+    "$(fm_event_path_clean "$key")" \
     "$failures" \
     "$(fm_event_path_clean "$reason")" \
     "$since" \
@@ -205,6 +207,7 @@ fm_event_path_record_read() {
   local state=$1 file line key value
   EVENT_PATH_STATUS=""
   EVENT_PATH_BACKEND=""
+  EVENT_PATH_KEY=""
   EVENT_PATH_FAILURES=""
   EVENT_PATH_REASON=""
   EVENT_PATH_SINCE=""
@@ -218,6 +221,7 @@ fm_event_path_record_read() {
     case "$key" in
       status) EVENT_PATH_STATUS=$value ;;
       backend) EVENT_PATH_BACKEND=$value ;;
+      key) EVENT_PATH_KEY=$value ;;
       failures) EVENT_PATH_FAILURES=$value ;;
       reason) EVENT_PATH_REASON=$value ;;
       since) EVENT_PATH_SINCE=$value ;;

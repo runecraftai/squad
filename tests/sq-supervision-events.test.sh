@@ -1066,4 +1066,36 @@ grep -q 'herdr' "$TMP/ev.err" || fail "the closing line must name the herdr back
 [ "$_event_cap_key" = "" ] || fail "a restart with no confirmed herdr key must not adopt tuios:s2, got '$_event_cap_key'"
 pass "event_path_restore: a restarted sentry keys the inherited degradation by the record's own backend, and closes it when that backend has no confirmed key"
 
+# --- case 15: a restart restores the degradation to the key that degraded ----
+
+reset_state
+record_live_sentry || fail "could not record a live sentry for the restart-degraded-key case"
+fm_write_meta "$STATE_DIR/tk60.meta" "window=s2:wG:pQ" "backend=herdr" "kind=strike"
+EVENT_CAP_FAIL_MAX=1
+EVENT_CAP_RETRY_BASE_SECS=1
+EVENT_CAP_RETRY_MAX_SECS=1
+PROBE_OK=1
+# shellcheck disable=SC2329 # Runtime overrides called by the isolated sentry.
+fm_backend_events_capable() { PROBE_CALLS=$((PROBE_CALLS + 1)); [ "$PROBE_OK" = 1 ]; }
+# shellcheck disable=SC2329 # Runtime overrides called by the isolated sentry.
+fm_backend_wait_transition() { printf 'herdr socket refused\n' >&2; return 2; }
+: > "$TMP/ev.err"
+run_events "$TMP/ev.err" 1
+fm_event_path_record_read "$STATE_DIR" || fail "the herdr:s2 reader failure must publish the record"
+[ "$EVENT_PATH_KEY" = herdr:s2 ] || fail "the record must name the degraded backend:session, got '$EVENT_PATH_KEY'"
+fm_event_path_confirmed_write "$STATE_DIR" herdr:s1
+restart_sentry_memory
+: > "$TMP/ev.err"
+event_path_restore 2>> "$TMP/ev.err"
+[ "$_event_cap_key" = herdr:s2 ] || fail "a restart must restore the degradation to the key that degraded (herdr:s2), got '$_event_cap_key'"
+PROBE_OK=0
+event_wait_or_sleep 2>> "$TMP/ev.err"
+grep -q 'CLOSED' "$TMP/ev.err" && fail "a restart over a still-dead herdr:s2 path must not close it: $(cat "$TMP/ev.err")"
+[ -e "$EVENT_RECORD" ] || fail "a restart over a still-dead herdr:s2 path must keep its record"
+case "$(run_guard)" in
+  *'the herdr event path is disabled'*) : ;;
+  *) fail "a restart over a still-dead herdr:s2 path must keep the guard DEGRADED: '$(run_guard)'" ;;
+esac
+pass "event_path_restore: a restart restores the degradation to the backend:session that degraded, not the most recently confirmed one"
+
 echo "# sq-supervision-events.test.sh: all assertions passed"
