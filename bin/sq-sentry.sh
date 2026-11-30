@@ -1435,6 +1435,7 @@ event_wait_or_sleep() {
     if fm_backend_events_capable "$first_backend" "$first_session"; then
       _event_cap_ok=1
       _event_cap_confirmed=1
+      _event_cap_fails=0
     else
       # A failed probe on a confirmed path is a reader failure: it counts toward
       # the threshold and degrades visibly past it. Every failed probe schedules

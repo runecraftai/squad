@@ -326,6 +326,7 @@ _event_cap_retry_at=0
 event_wait_or_sleep 2>> "$TMP/ev.err"
 after_calls=$(wc -l < "$TMP/wtcalls" | tr -d '[:space:]')
 [ "$after_calls" -gt "$before_calls" ] || fail "a dead event path must keep retrying after the backoff, got $before_calls -> $after_calls reader attempts"
+event_wait_or_sleep 2>> "$TMP/ev.err"
 [ "$_event_cap_backoff" -le "$EVENT_CAP_RETRY_MAX_SECS" ] || fail "retry backoff must stay bounded, got $_event_cap_backoff"
 [ "$_event_cap_backoff" -gt 1 ] || fail "a repeated failure must widen the retry backoff, got $_event_cap_backoff"
 pass "event_wait_or_sleep: a path that stays dead keeps reporting degraded and keeps retrying on a bounded backoff"
@@ -576,5 +577,33 @@ event_wait_or_sleep 2>> "$TMP/ev.err"
 [ -z "$(run_guard)" ] || fail "a never-confirmed backend must raise no guard alarm across a window flap"
 [ ! -s "$TMP/wtcalls" ] || fail "a probe that never passed must not reach the reader"
 pass "event_wait_or_sleep: a never-confirmed backend stays silent across a window flap"
+
+reset_state
+record_live_sentry || fail "could not record a live sentry for the probe-reset case"
+fm_write_meta "$STATE_DIR/tk16.meta" "window=default:wG:pQ" "backend=herdr" "kind=strike"
+EVENT_CAP_FAIL_MAX=2
+EVENT_CAP_RETRY_BASE_SECS=1
+EVENT_CAP_RETRY_MAX_SECS=1
+PROBE_OK=1
+PROBE_CALLS=0
+# shellcheck disable=SC2329 # Runtime overrides called by the isolated sentry.
+fm_backend_events_capable() { PROBE_CALLS=$((PROBE_CALLS + 1)); [ "$PROBE_OK" = 1 ]; }
+# shellcheck disable=SC2329 # Runtime overrides called by the isolated sentry.
+fm_backend_wait_transition() { printf 'WT\n' >> "$TMP/wtcalls"; return 2; }
+: > "$TMP/wtcalls"
+: > "$TMP/ev.err"
+run_events "$TMP/ev.err" 2
+[ -e "$EVENT_RECORD" ] || fail "the probe-reset case must first reach the degraded state"
+PROBE_OK=0
+_event_cap_retry_at=0
+event_wait_or_sleep 2>> "$TMP/ev.err"
+degraded_before=$(grep -c 'event path DEGRADED' "$TMP/ev.err")
+PROBE_OK=1
+_event_cap_retry_at=0
+event_wait_or_sleep 2>> "$TMP/ev.err"
+degraded_after=$(grep -c 'event path DEGRADED' "$TMP/ev.err")
+[ "$degraded_after" = "$degraded_before" ] \
+  || fail "a passed probe must reset the consecutive count: one reader failure after a pass must not re-degrade the path"
+pass "event_wait_or_sleep: a passed capability probe resets the consecutive reader-failure count"
 
 echo "# sq-supervision-events.test.sh: all assertions passed"
