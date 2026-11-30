@@ -114,7 +114,7 @@ DRILL_BIN=$(fm_drill_bin) || block 'drill CLI is not installed'
 # with their reason. A run parked at a gate belongs to the worker and is never
 # declared or reported here.
 record_external_wait() {  # <axi-output>
-  local out=$1 run branch status outcome decl line
+  local out=$1 run branch status outcome decl line state
   run=$(scalar "$out" id)
   case "$run" in ''|*[!a-zA-Z0-9_-]*) return 0 ;; esac
   branch=$(scalar "$out" branch)
@@ -132,14 +132,17 @@ record_external_wait() {  # <axi-output>
   fm_drill_current_run "$PWD" 20 20
   [ "$SQ_DRILL_RUN_SOURCE" = full ] || return 0
   decl="${SQUAD_CLASSIFY_PAUSED_VERB:-$SQUAD_CLASSIFY_PAUSED_VERB_DEFAULT}: awaiting external merge or close of the drill CI monitor (run $run)"
-  if [ "$(fm_drill_current_run_state)" = active ]; then
+  state=$(fm_drill_current_run_state)
+  if [ "$state" = active ]; then
     grep -qxF -- "$decl" "$STATUS" 2>/dev/null && return 0
     status_line_append "$STATUS" "$decl" \
       || printf 'error: could not append the declared wait to %s\n' "$STATUS" >&2
     return 0
   fi
   # The declared wait is over: report it once, with the reason. Only a run this
-  # helper declared is reported here; an ordinary return never presumes an outcome.
+  # helper declared is reported here, and only once its outcome is terminal; an
+  # unrecognised outcome is not presumed to be a failure either.
+  [ "$state" = terminal ] || return 0
   grep -qxF -- "$decl" "$STATUS" 2>/dev/null || return 0
   status=$(scalar "$SQ_DRILL_RUN_OUT" status)
   outcome=$(scalar "$SQ_DRILL_RUN_OUT" outcome)

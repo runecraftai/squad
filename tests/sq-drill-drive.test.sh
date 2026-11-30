@@ -31,6 +31,7 @@ if [ "${1:-}" = runs ]; then
   [ -e "$RECOVERY_TEST/ended-bad" ] && st=failed
   [ -e "$RECOVERY_TEST/ended-completed-failed" ] && st=completed
   [ -e "$RECOVERY_TEST/ended-completed-empty" ] && st=completed
+  [ -e "$RECOVERY_TEST/ended-completed-skipped" ] && st=completed
   printf '%s feature %s\n' "$st" "$RECOVERY_HEAD"
   exit 0
 fi
@@ -67,6 +68,7 @@ case "$2" in
       [ -e "$RECOVERY_TEST/ended-bad" ] && st=failed oc=failed
       [ -e "$RECOVERY_TEST/ended-completed-failed" ] && st=completed oc=failed
       [ -e "$RECOVERY_TEST/ended-completed-empty" ] && st=completed oc=
+      [ -e "$RECOVERY_TEST/ended-completed-skipped" ] && st=completed oc=skipped
       printf 'run:\n  id: run-1\n  status: %s\n  branch: feature\n  head: %s\n' "$st" "$RECOVERY_HEAD"
       [ "$st" = running ] || [ -z "$oc" ] || printf 'outcome: %s\n' "$oc"
       exit 0
@@ -337,3 +339,13 @@ assert_grep 'failed: drill CI monitor ended: run run-1 completed' "$SQUAD_BASE/s
 expect_code 0 "$(grep -c '^done: drill CI monitor ended' "$SQUAD_BASE/state/probe.status")" \
   'a completed run with no outcome is never reported as done'
 pass 'a completed run without a passed outcome is reported as a failure'
+
+# --- an unrecognised terminal outcome is not presumed to be a failure -----------
+reset_case wait
+rm -f "$TMP/ended-ok" "$TMP/ended-bad" "$TMP/ended-completed-failed" "$TMP/ended-completed-empty" "$TMP/ended-completed-skipped"
+drive run --intent intent
+: > "$TMP/ended-completed-skipped"
+drive run --intent intent
+expect_code 0 "$(grep -c 'drill CI monitor ended' "$SQUAD_BASE/state/probe.status")" \
+  'an unrecognised outcome writes no end line'
+pass 'an unrecognised terminal outcome writes no end line'
