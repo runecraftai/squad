@@ -21,21 +21,25 @@
 #
 # Declared external wait: a successful call whose run is still in the drill CI
 # monitor (active, no gate parked, waiting only for the pull request to be merged
-# or closed) appends ONE `paused:` declaration to this task's status and then
+# or closed) appends ONE `paused [key=drill-ci-wait-<run>]:` declaration to this task's status and then
 # holds that wait inside this same invocation instead of returning to the worker.
-# The hold re-reads this branch's run every SQUAD_DRILL_WAIT_POLL_SECS (default 60)
+# The hold re-reads this branch's run every SQUAD_DRILL_WAIT_POLL_SECS (default 60, min 1)
 # and prints or appends nothing while the run stays active. It ends on one of three
 # conditions:
-#   - the run reaches a terminal outcome: exactly one closing line is appended and
+#   - the run reaches a terminal outcome: a `resolved [key=...]:` line closes the
+#     declaration, then exactly one closing line is appended and
 #     the call returns. Only outcome passed or checks-passed writes `done:`; every
-#     other terminal result, including an unrecognised or unverified lifecycle,
-#     writes `failed:` carrying its status and outcome as the reason;
-#   - the run parks at a gate: exactly one `resolved:` line naming the gate step is
+#     other outcome writes `failed:` carrying its status and outcome as the reason;
+#     a passed outcome whose lifecycle is unverified still writes `done:`, marked so;
+#   - the run parks at a gate: a `resolved [key=...]:` line closes the declaration,
+#     naming the gate step, and the call returns so the worker answers the gate (a
 #     appended and the call returns so the worker answers the gate (a parked gate is
 #     never held);
-#   - the hold window SQUAD_DRILL_WAIT_MAX_SECS (default 3600) elapses: the call
+#   - the hold window SQUAD_DRILL_WAIT_MAX_SECS (default 600) elapses: the call
 #     returns with no new status line. The declaration stays, and the worker's next
-#     call re-enters the hold silently.
+#     call re-enters the hold silently. The default is below bin/sq-sentry.sh's
+#     PAUSE_MAX_SECS (3600), but that age-out clock is the declaration's status mtime
+#     and a silent return does not renew it.
 # A wait therefore produces at most one turn edge per hold window instead of one per
 # poll - the 2026-11-26 storm, where a delivery already reported done touched the
 # turn-end marker every 30-50s for hours. The verb and its absorb semantics are
@@ -122,8 +126,12 @@ wait_window_secs() {  # <env-name> <default-secs>
   case "$v" in ''|*[!0-9]*) printf '%s\n' "$2" ;; *) printf '%s\n' "$v" ;; esac
 }
 
+wait_key() {  # <run>
+  printf 'drill-ci-wait-%s' "$1"
+}
+
 declare_external_wait() {  # <decl>
-  grep -qxF -- "$1" "$STATUS" 2>/dev/null && return 0
+  [ "$(last_status_state_line "$STATUS")" = "$1" ] && return 0
   status_line_append "$STATUS" "$1" \
     || printf 'error: could not append the declared wait to %s\n' "$STATUS" >&2
   return 0
@@ -132,7 +140,7 @@ declare_external_wait() {  # <decl>
 park_external_wait() {  # <run>
   local step
   step=$(scalar "$SQ_DRILL_RUN_OUT" step)
-  status_line_append "$STATUS" "resolved: drill CI monitor parked at gate ${step:-unknown} (run $1); answer the gate" \
+  status_line_append "$STATUS" "resolved [key=$(wait_key "$1")]: drill CI monitor parked at gate ${step:-unknown} (run $1); answer the gate" \
     || printf 'error: could not append the parked gate to %s\n' "$STATUS" >&2
   return 0
 }
@@ -140,19 +148,20 @@ park_external_wait() {  # <run>
 # Report a declared wait whose run is no longer active, once, from the captured
 # run in SQ_DRILL_RUN_*. Only a wait this helper declared is reported.
 close_external_wait() {  # <run> <decl>
-  local run=$1 decl=$2 state status outcome line
+  local run=$1 decl=$2 status outcome line
   grep -qxF -- "$decl" "$STATUS" 2>/dev/null || return 0
-  state=$(fm_drill_current_run_state)
   status=$(scalar "$SQ_DRILL_RUN_OUT" status)
   outcome=$(scalar "$SQ_DRILL_RUN_OUT" outcome)
-  case "$state:$outcome" in
-    terminal:passed|terminal:checks-passed) line="done: drill CI monitor ended: run $run merged or closed" ;;
+  case "$outcome" in
+    passed|checks-passed) line="done: drill CI monitor ended: run $run merged or closed" ;;
     *) line="failed: drill CI monitor ended: run $run ${status:-unknown}${outcome:+/$outcome}" ;;
   esac
   if [ "$SQ_DRILL_RUN_SOURCE" = unverified ]; then
     line="$line (run lifecycle unverified)"
   fi
   grep -qxF -- "$line" "$STATUS" 2>/dev/null && return 0
+  status_line_append "$STATUS" "resolved [key=$(wait_key "$run")]: drill CI monitor wait ended (${status:-unknown}${outcome:+/$outcome})" \
+    || printf 'error: could not close the declared wait in %s\n' "$STATUS" >&2
   status_line_append "$STATUS" "$line" \
     || printf 'error: could not append the ended wait to %s\n' "$STATUS" >&2
   return 0
@@ -165,7 +174,8 @@ close_external_wait() {  # <run> <decl>
 hold_external_wait() {  # <run> <decl>
   local run=$1 decl=$2 poll deadline
   poll=$(wait_window_secs SQUAD_DRILL_WAIT_POLL_SECS 60)
-  deadline=$((SECONDS + $(wait_window_secs SQUAD_DRILL_WAIT_MAX_SECS 3600)))
+  [ "$poll" -ge 1 ] || poll=1
+  deadline=$((SECONDS + $(wait_window_secs SQUAD_DRILL_WAIT_MAX_SECS 600)))
   while [ "$SECONDS" -lt "$deadline" ]; do
     sleep "$poll"
     fm_drill_current_run "$PWD" 20 20
@@ -202,7 +212,7 @@ record_external_wait() {  # <axi-output>
   if fm_drill_current_run_parked; then
     return 0
   fi
-  decl="${SQUAD_CLASSIFY_PAUSED_VERB:-$SQUAD_CLASSIFY_PAUSED_VERB_DEFAULT}: awaiting external merge or close of the drill CI monitor (run $run)"
+  decl="${SQUAD_CLASSIFY_PAUSED_VERB:-$SQUAD_CLASSIFY_PAUSED_VERB_DEFAULT} [key=$(wait_key "$run")]: awaiting external merge or close of the drill CI monitor (run $run)"
   if [ "$(fm_drill_current_run_state)" = active ]; then
     declare_external_wait "$decl"
     hold_external_wait "$run" "$decl"
