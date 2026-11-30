@@ -36,6 +36,10 @@
 # spawn-capable backend, currently experimental herdr, zellij, orca, cmux, or TUIOS,
 # carries an explicit `backend=` line.
 #
+# A refused configured backend is terminal and never a substitute: the refusal
+# record helpers below make that refusal durable, so a later dispatch cannot
+# quietly take the refused backend's place.
+#
 # Event-source framing (herdr-addendum "Events as the core abstraction"): a
 # backend's supervision surface is conceptually an EVENT SOURCE - it produces
 # task events (status-changed, went-stale, exited) that map onto Squad's
@@ -240,6 +244,52 @@ fm_backend_detect_cmux_app_is_ancestor() {
   return 1
 }
 
+# fm_backend_configured: the backend a NEW spawn resolves to when nothing is passed
+# per task - SQUAD_BACKEND, then the first non-empty line of config/backend, or
+# empty when neither is set. Runtime auto-detection and the tmux default are
+# resolution, never configuration, so they are absent here. fm_backend_name builds
+# on it. Nothing else reads it for policy: the divergence baseline is
+# fm_backend_selected (config/backend first, then SQUAD_BACKEND), and the refusal
+# record is owned by fm_backend_refusal_source, which accepts either selection and
+# stamps where it came from. The refusal's clear rule reads only
+# fm_backend_base_configured, so an environment value never ends a refusal.
+fm_backend_configured() {
+  if [ -n "${SQUAD_BACKEND:-}" ]; then
+    printf '%s' "$SQUAD_BACKEND"
+    return 0
+  fi
+  fm_backend_base_configured
+}
+
+# fm_backend_base_configured: the base's own config/backend selection, ignoring
+# the SQUAD_BACKEND override.
+fm_backend_base_configured() {
+  local line v
+  if [ -f "$SQUAD_BACKEND_CONFIG_DIR/backend" ]; then
+    while IFS= read -r line || [ -n "$line" ]; do
+      v=$(printf '%s' "$line" | tr -d '[:space:]')
+      if [ -n "$v" ]; then
+        printf '%s' "$v"
+        return 0
+      fi
+    done < "$SQUAD_BACKEND_CONFIG_DIR/backend"
+  fi
+  printf ''
+}
+
+# fm_backend_selected: which backend this base selects - config/backend when the
+# base sets it, else the SQUAD_BACKEND override, else empty. The divergence
+# baseline reads it.
+fm_backend_selected() {
+  local v
+  v=$(fm_backend_base_configured)
+  if [ -n "$v" ]; then
+    printf '%s' "$v"
+    return 0
+  fi
+  printf '%s' "${SQUAD_BACKEND:-}"
+}
+
 # fm_backend_name: resolve the ACTIVE backend for a NEW spawn, absent an
 # explicit per-task override. Precedence: SQUAD_BACKEND env, then config/backend
 # (a single word on its first non-empty line, mirroring config/crew-harness),
@@ -254,19 +304,11 @@ fm_backend_detect_cmux_app_is_ancestor() {
 # ancestry, after the claude wrapper stripped CMUX_WORKSPACE_ID) is visibly
 # distinct from the primary-marker case.
 fm_backend_name() {
-  local line v detected marker
-  if [ -n "${SQUAD_BACKEND:-}" ]; then
-    printf '%s' "$SQUAD_BACKEND"
+  local v detected marker
+  v=$(fm_backend_configured)
+  if [ -n "$v" ]; then
+    printf '%s' "$v"
     return 0
-  fi
-  if [ -f "$SQUAD_BACKEND_CONFIG_DIR/backend" ]; then
-    while IFS= read -r line || [ -n "$line" ]; do
-      v=$(printf '%s' "$line" | tr -d '[:space:]')
-      if [ -n "$v" ]; then
-        printf '%s' "$v"
-        return 0
-      fi
-    done < "$SQUAD_BACKEND_CONFIG_DIR/backend"
   fi
   # Called directly (not in a command substitution) so the detect signal
   # globals survive into the notice below.
@@ -287,6 +329,104 @@ fm_backend_name() {
     return 0
   fi
   printf 'tmux'
+}
+
+# --- configured-backend refusal record --------------------------------------
+#
+# A backend refusal is a blocker, never a substitute (AGENTS.md section 4): the
+# refused backend stays the backend of record and no other backend may take the
+# mission instead. This record is that refusal made durable, so the refusal
+# survives the dispatch's own process and the unit's state shows it.
+#
+# It is written by the refused spawn (bin/sq-spawn.sh), read by every later
+# dispatch of the same base, and stamped with where the base's selection of the
+# refused backend came from: `config` when config/backend named it, `env` when
+# only SQUAD_BACKEND did. It also keeps the config/backend in force at the
+# refusal, so a later config change is detected as a change rather than as a
+# state the record was already written under. A record ends in one of two ways.
+# A successful spawn on the recorded backend always clears it. A configuration
+# change clears it: config/backend set to a known backend that differs from both
+# the recorded backend and the config in force at the refusal, or removed while
+# the record was stamped `config`. An `env` record also clears when SQUAD_BACKEND
+# is withdrawn while config/backend names a known backend other than the recorded
+# one. A bare SQUAD_BACKEND change never clears it, because an override changing
+# is exactly the bypass this record exists to stop. There is deliberately no separate override knob - a
+# commander who wants a different backend changes config/backend, and that change
+# is itself the auditable act.
+#
+# Layout is the ordinary `key=value` line format every Squad record uses:
+#   backend=<name that refused>
+#   source=<config|env: where the base selected it>
+#   config=<config/backend in force at the refusal, empty when unset>
+#   at=<UTC timestamp of the refusal>
+#   reason=<one line of the refusal, repeatable>
+#   next_action=<what clears it>
+
+fm_backend_refusal_path() {
+  printf '%s/.backend-refusal' "$SQUAD_BACKEND_STATE_DIR"
+}
+
+fm_backend_refusal_source() {  # <backend> -> config|env when the base selects it, else empty
+  local backend=$1
+  [ -n "$backend" ] || return 0
+  if [ "$backend" = "$(fm_backend_base_configured)" ]; then
+    fm_backend_validate_spawn "$backend" 2>/dev/null && printf 'config'
+  elif [ "$backend" = "${SQUAD_BACKEND:-}" ] && fm_backend_validate_spawn "$backend" 2>/dev/null; then
+    printf 'env'
+  fi
+}
+
+fm_backend_refusal_field() {  # <key> -> last recorded value, or empty
+  fm_meta_get "$(fm_backend_refusal_path)" "$1"
+}
+
+fm_backend_refusal_reasons() {  # -> every recorded refusal line, joined by ' | '
+  local path line out=
+  path=$(fm_backend_refusal_path)
+  [ -f "$path" ] || return 0
+  while IFS= read -r line; do
+    case "$line" in
+      reason=*) out="${out}${out:+ | }${line#reason=}" ;;
+    esac
+  done < "$path"
+  printf '%s' "$out"
+}
+
+fm_backend_refusal_next_action() {  # <backend>
+  case "$1" in
+    tuios)
+      printf '%s' 'free a TUIOS workspace and re-run the dispatch: merge and tear down a delivered task holding one, or add an empty workspace to the configured session; a different backend is never a substitute'
+      ;;
+    *)
+      printf '%s' "clear the $1 refusal named above, then re-run the dispatch; a different backend is never a substitute"
+      ;;
+  esac
+}
+
+fm_backend_refusal_write() {  # <backend> <reason, one or more lines>
+  local backend=$1 reason=$2 path tmp line stamp
+  path=$(fm_backend_refusal_path)
+  stamp=$(fm_backend_refusal_source "$backend")
+  mkdir -p "$(dirname "$path")" || return 1
+  tmp="$path.tmp.$$"
+  {
+    printf 'backend=%s\n' "$backend"
+    printf 'source=%s\n' "$stamp"
+    printf 'config=%s\n' "$(fm_backend_base_configured)"
+    printf 'at=%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+    while IFS= read -r line; do
+      [ -n "$line" ] || continue
+      printf 'reason=%s\n' "$line"
+    done <<EOF
+$reason
+EOF
+    printf 'next_action=%s\n' "$(fm_backend_refusal_next_action "$backend")"
+  } > "$tmp" || { rm -f "$tmp"; return 1; }
+  mv "$tmp" "$path" || { rm -f "$tmp"; return 1; }
+}
+
+fm_backend_refusal_clear() {
+  rm -f "$(fm_backend_refusal_path)"
 }
 
 # fm_backend_validate: refuse an unknown backend LOUDLY. Silent on success.

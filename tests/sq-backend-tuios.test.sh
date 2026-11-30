@@ -928,6 +928,26 @@ assert_contains "$(cat "$SQUAD_TUIOS_LOG")" 'new-window sq-base-a --session owne
 assert_contains "$(cat "$SQUAD_TUIOS_LOG")" 'new-window sq-base-b --session owned --cwd /tmp/base-b --workspace 3 --no-focus --print-id' 'second base did not create an unfocused task in a distinct workspace'
 rm -rf "$legacy_lock"
 pass 'flock serializes concurrent allocations across bases and keeps the per-session lock inode stable'
+
+TUIOS_ADAPTER="$(dirname "${BASH_SOURCE[0]}")/../bin/backends/tuios.sh"
+[ "$(SQUAD_TUIOS_WORKSPACE_WAIT_SECS=08 bash -c '. "$1"; fm_backend_tuios_workspace_wait_secs' _ "$TUIOS_ADAPTER")" = 8 ] \
+  || fail 'a leading-zero workspace wait must read as its decimal value, not an arithmetic error'
+[ "$(SQUAD_TUIOS_WORKSPACE_WAIT_SECS=09 bash -c '. "$1"; fm_backend_tuios_lock_budget_secs' _ "$TUIOS_ADAPTER")" = 102 ] \
+  || fail 'a leading-zero workspace wait must budget the session queue in decimal seconds'
+pass 'TUIOS backend: a leading-zero workspace wait is read as decimal seconds, so the queue budget does not abort the allocation'
+
+flock_error_bin="$TMP_ROOT/flock-error-bin"
+mkdir -p "$flock_error_bin"
+printf '#!/usr/bin/env bash\nexit 65\n' > "$flock_error_bin/flock"
+chmod +x "$flock_error_bin/flock"
+flock_error_rc=0
+# shellcheck disable=SC2016 # $1 is deliberately left for the inner bash -c to expand from its positional arguments.
+flock_error_err=$(PATH="$flock_error_bin:$PATH" XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" SQUAD_BACKEND_CONFIG_DIR="$TMP_ROOT/flock-error-config" \
+  SQUAD_TUIOS_WORKSPACE_WAIT_SECS=0 timeout 10 bash -c '. "$1"; fm_backend_tuios_create_task owned sq-flock-error /tmp/wt' _ "$TUIOS_ADAPTER" 2>&1) || flock_error_rc=$?
+[ "$flock_error_rc" = 1 ] || fail "a persistent flock error must fail the allocation at once, got exit $flock_error_rc"
+assert_contains "$flock_error_err" 'cannot lock TUIOS workspace file' 'a flock error must be reported as the lock failure'
+assert_not_contains "$flock_error_err" 'busy behind another dispatch' 'a flock error must not be reported as session contention'
+pass 'TUIOS backend: a flock error fails fast with its own cause instead of spinning as session contention'
 printf '2\n' > "$SQUAD_TUIOS_CREATED_WORKSPACE"
 printf 'sq-spawn-test\n' > "$SQUAD_TUIOS_CREATED_WORKSPACE_NAME"
 

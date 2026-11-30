@@ -142,6 +142,10 @@ fm_backend_tuios_workspace_leased() {  # <session> <workspace>
 }
 
 fm_backend_tuios_next_workspace() {  # <session> -> lowest unused, unnamed existing workspace
+  # Returns 2, without printing, when every candidate workspace is taken: that is
+  # a queue condition whose message and wait are owned by
+  # fm_backend_tuios_allocate_workspace. Every other nonzero return is a hard
+  # error and already names its cause.
   local session=$1 inventory windows preferred candidate
   inventory=$(fm_backend_tuios_list_workspaces_json "$session") || {
     echo 'error: cannot read authoritative TUIOS workspace inventory' >&2
@@ -182,8 +186,62 @@ fm_backend_tuios_next_workspace() {  # <session> -> lowest unused, unnamed exist
     printf '%s' "$candidate"
     return 0
   done
-  echo 'error: no empty, unnamed TUIOS workspace is available for this task' >&2
-  return 1
+  return 2
+}
+
+# fm_backend_tuios_workspace_wait_secs: how long ONE dispatch waits in this
+# backend's own queue for a workspace to free before refusing.
+# A delivered task keeps its workspace until it is merged and torn down, so the
+# wait is what lets this backend's queue drain on its own instead of sending the
+# dispatch somewhere else. `SQUAD_TUIOS_WORKSPACE_WAIT_SECS=0` disables it (tests
+# and a base that would rather refuse than wait); a malformed value falls back to
+# the default rather than silently waiting forever.
+fm_backend_tuios_workspace_wait_secs() {
+  local value=${SQUAD_TUIOS_WORKSPACE_WAIT_SECS:-120}
+  case "$value" in
+    ''|*[!0-9]*) printf '%s' 120 ;;
+    *) printf '%s' "$((10#$value))" ;;
+  esac
+}
+
+# fm_backend_tuios_lock_budget_secs: how long a dispatch waits for its turn in the
+# session's allocation queue. Each head ahead of it may hold the lock for one full
+# workspace wait, so the budget covers a bounded number of heads plus a grace
+# period; a queue deeper than that is reported as contention, never a refusal.
+fm_backend_tuios_lock_budget_secs() {
+  local heads=8
+  printf '%s' $(( $(fm_backend_tuios_workspace_wait_secs) * heads + 30 ))
+}
+
+# fm_backend_tuios_allocate_workspace: the allocation a spawn actually makes.
+# It polls this session's own inventory until a workspace frees or the wait
+# budget is spent, and only then refuses - so a workspace held by a delivered,
+# unmerged task delays the dispatch instead of pushing it onto another backend.
+# Every other failure of fm_backend_tuios_next_workspace (an unreadable or
+# malformed inventory, an absent configured workspace) is not a queue condition
+# and returns immediately.
+fm_backend_tuios_allocate_workspace() {  # <session> -> workspace number
+  local session=$1 wait_secs deadline out rc announced=0
+  wait_secs=$(fm_backend_tuios_workspace_wait_secs)
+  deadline=$((SECONDS + wait_secs))
+  while :; do
+    if out=$(fm_backend_tuios_next_workspace "$session"); then
+      printf '%s' "$out"
+      return 0
+    else
+      rc=$?
+    fi
+    [ "$rc" -eq 2 ] || return "$rc"
+    if [ "$SECONDS" -ge "$deadline" ]; then
+      echo 'error: no empty, unnamed TUIOS workspace is available for this task' >&2
+      return 1
+    fi
+    if [ "$announced" -eq 0 ]; then
+      echo "tuios: every workspace in session '$session' is held; waiting up to ${wait_secs}s in the TUIOS queue rather than using another backend" >&2
+      announced=1
+    fi
+    sleep 2
+  done
 }
 
 fm_backend_tuios_name_workspace() {  # <session> <workspace> <name>
@@ -1284,7 +1342,7 @@ fm_backend_tuios_wait_transition() {  # <session> <timeout> <state_dir> <window.
   fifo_dir=$(mktemp -d "${TMPDIR:-/tmp}/sq-tuios-eventwait.XXXXXX") || { fm_backend_tuios_unusable_reason "could not create the tuios reader workspace"; return 2; }
   fifo="$fifo_dir/events"
   if ! mkfifo "$fifo" 2>/dev/null; then rm -rf "$fifo_dir"; fm_backend_tuios_unusable_reason "could not create the tuios reader fifo"; return 2; fi
-  "${reader[@]}" > "$fifo" 2>"$fifo_dir/reader.err" &
+  "${reader[@]}" > "$fifo" 2>"$fifo_dir/reader.err" 3>&- &
   reader_pid=$!
   if ! exec 9< "$fifo"; then kill "$reader_pid" 2>/dev/null || true; wait "$reader_pid" 2>/dev/null || true; rm -rf "$fifo_dir"; fm_backend_tuios_unusable_reason "could not open the tuios reader fifo"; return 2; fi
   if ! IFS= read -r -u 9 line || [ "$line" != "@subscribed" ]; then
@@ -1559,7 +1617,7 @@ fm_backend_tuios_same_label_window() {  # <session> <task-label> -> opaque id, o
 
 fm_backend_tuios_create_task() {  # <session> <task-label> <cwd> -> opaque window ID and workspace
   (
-  local session=$1 label=$2 cwd=$3 windows id workspace lockfile lock_fd lockroot
+  local session=$1 label=$2 cwd=$3 windows id workspace lockfile lock_fd lockroot rc lock_deadline
   lockroot=${XDG_RUNTIME_DIR:-$SQUAD_BACKEND_CONFIG_DIR}
   # Keep a stable file separate from the legacy lock directory: flock releases
   # ownership on process exit, and this path must never be unlinked while waiters
@@ -1568,23 +1626,34 @@ fm_backend_tuios_create_task() {  # <session> <task-label> <cwd> -> opaque windo
   mkdir -p "$lockroot" || return 1
   command -v flock >/dev/null 2>&1 || { echo "error: backend=tuios selected but 'flock' is not installed (required to serialize per-session workspace allocation)" >&2; return 1; }
   exec {lock_fd}>"$lockfile" || { echo "error: cannot open TUIOS workspace lock '$lockfile'" >&2; return 1; }
-  flock -x -w 10 "$lock_fd" || { echo 'error: timed out waiting for TUIOS workspace allocation' >&2; return 1; }
+  # The lock IS this session's allocation queue: the head of the queue is the
+  # only process polling for a free workspace, so a later dispatch keeps retrying
+  # for its turn through the queue budget rather than giving up behind the head.
+  lock_deadline=$((SECONDS + $(fm_backend_tuios_lock_budget_secs)))
+  while :; do
+    flock -x -w 1 "$lock_fd" && break
+    rc=$?
+    [ "$rc" -eq 1 ] || { echo "error: cannot lock TUIOS workspace file '$lockfile' (flock exit $rc)" >&2; return 1; }
+    [ "$SECONDS" -lt "$lock_deadline" ] || { echo "error: TUIOS workspace allocation for session '$session' is busy behind another dispatch; this is contention, not a backend refusal, so nothing is recorded - retry the dispatch" >&2; return 3; }
+  done
   windows=$(fm_backend_tuios_list_windows_json "$session") || { echo "error: cannot read TUIOS window inventory for '$session'" >&2; return 1; }
   if printf '%s' "$windows" | jq -e --arg label "$label" "$SQUAD_BACKEND_TUIOS_JQ_LIB"'
     [.windows[] | select((tlabels | index($label)) != null)] | length > 0
   ' >/dev/null; then
     echo "error: TUIOS task label '$label' already exists in '$session'; close that window or use the recorded task's recovery path" >&2
-    return 1
+    return 3
   fi
-  workspace=$(fm_backend_tuios_next_workspace "$session") || return 1
+  workspace=$(fm_backend_tuios_allocate_workspace "$session") || return 1
   fm_backend_tuios_name_workspace "$session" "$workspace" "$label" || {
     echo "error: could not name TUIOS workspace $workspace for task '$label'" >&2
     fm_backend_tuios_unname_workspace_if_empty "$session" "$workspace" "$label" >/dev/null 2>&1 || true
     return 1
   }
-  id=$("$(fm_backend_tuios_bin)" new-window "$label" --session "$session" --cwd "$cwd" --workspace "$workspace" --no-focus --print-id 2>/dev/null) || {
+  id=$("$(fm_backend_tuios_bin)" new-window "$label" --session "$session" --cwd "$cwd" --workspace "$workspace" --no-focus --print-id) || {
+    rc=$?
     fm_backend_tuios_unname_workspace_if_empty "$session" "$workspace" "$label" >/dev/null 2>&1 || true
-    return 1
+    [ "$rc" -ge 128 ] || rc=1
+    return "$rc"
   }
   case "$id" in ''|*[!A-Za-z0-9._@%-]*)
     echo 'error: TUIOS returned malformed opaque window id' >&2

@@ -201,6 +201,7 @@ family_for_basename() {
     sq-herdr-session-cleanup.test.sh|sq-send-resolve-key.test.sh|sq-send-strict.test.sh|sq-spawn-batch.test.sh|\
     sq-spawn-dispatch-profile.test.sh|\
     sq-trace-context-spawn.test.sh|sq-spawn-worktree-settle.test.sh|\
+    sq-spawn-backend-refusal.test.sh|\
     sq-teardown-endpoint-safety.test.sh)
       printf '%s\n' backend-dispatch
       ;;

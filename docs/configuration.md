@@ -96,6 +96,7 @@ state/               volatile runtime signals; gitignored
   .handoff-queue         durable new-session handoff requests: ts<TAB>seq<TAB>kind<TAB>key<TAB>state<TAB>payload; state pending -> surfaced -> resolved (docs/handoff-request.md)
   .handoff-queue.lock .handoff-queue.seq  handoff-queue serialization and sequence records
   .<id>.open-decisions-cursor  per-task byte cursor and folded open-decision set bounding the OPEN DECISIONS scan's cost to new status-log appends; written only by sq-classify-lib.sh's status_open_decisions_incremental, removed by teardown, safe to delete (forces one full re-fold)
+  .backend-refusal   durable refusal record for the backend the base selected (backend, refusal text, next action); written by sq-spawn through bin/sq-backend.sh helpers, and the Runtime backend section owns when it clears
   .afk               durable away-mode flag; present = sub-supervisor may inject escalations (set by /afk, cleared on user return)
   .orca-tab-<id> .orca-tab-<id>.lock  Orca mission-tab close receipt and its per-task close lock; only a confirmed close is recorded, a runtime error preserves the record for a retry, and teardown removes both (docs/orca-backend.md "Current lifecycle and safety")
   window-states      derived per-window tmux sidebar truth, one TSV line per tmux task window; contract owned by bin/sq-window-state.sh (docs/configuration.md "Operational base layout and state")
@@ -169,6 +170,14 @@ Zellij, Orca, TUIOS, and herdr-core are never auto-detected; select them by putt
 Any value other than `tmux`, `herdr`, `zellij`, `orca`, `cmux`, `tuios`, or `herdr-core` is rejected until another adapter is implemented and verified.
 `sq-spawn.sh` accepts `tmux`, `herdr`, `zellij`, `orca`, `cmux`, `tuios`, and `herdr-core` for ship and recon tasks; `backend=orca`, `backend=cmux`, `backend=tuios`, and `backend=herdr-core` still refuse `--xo` until XO launch semantics are designed for each.
 A relaunch whose recorded backend differs from the one this spawn resolved is refused unless `--backend` names the target explicitly, so a changed default never silently moves an existing task to another provider; the old endpoint is retired through its recorded backend first.
+A refusal from the configured backend is terminal for that dispatch and never a substitute: the refused spawn writes the durable record owned by `bin/sq-backend.sh` (local gitignored `state/.backend-refusal`, naming the backend, the refusal text, and the next action), and while that record stands every later dispatch of the base refuses to spawn on any other backend.
+An XO launch is out of scope, since a remote XO runs only on its own route.
+The record clears on the two events that genuinely end the refusal: a spawn on the recorded backend that succeeds, or a configuration change.
+A change to `config/backend` since the refusal that names a known backend other than both the recorded one and the value in force at the refusal clears it whatever selected the refused backend, and removing or blanking `config/backend` clears a record that config selected.
+An environment-selected refusal also clears when `SQUAD_BACKEND` is withdrawn while `config/backend` names a known backend other than the recorded one.
+A change of `SQUAD_BACKEND` to another value never clears a record, and withdrawing `SQUAD_BACKEND` with no `config/backend` selection leaves the environment-selected refusal standing.
+A base therefore moves to another backend only by changing `config/backend` deliberately, never by a refused dispatch falling through.
+A per-task `--backend` that diverges from the configured backend stays legal under current authority for that exact task alone, and it is never silent: it prints a notice naming both backends and records `backend_diverged_from=<configured>` in the task's metadata so the divergence is visible in the unit's own state.
 `codex-app` is not an accepted runtime backend yet; [`docs/codex-app-backend.md`](codex-app-backend.md) owns the Codex App boundary.
 The session-start XO liveness sweep uses the recovery-grade `fm_backend_agent_state` classifier where verified.
 The comment above that function in `bin/sq-backend.sh` is the single owner of its detailed state contract and recovery authorization.
@@ -178,7 +187,7 @@ A zellij spawn additionally version-gates against the installed `zellij` binary'
 A cmux spawn additionally version-gates against the installed `cmux` binary's version, requires `jq`, and requires the control socket to be reachable and accessible (see [`docs/cmux-backend.md`](cmux-backend.md) "Setup" for the one-time socket-access configuration this needs; Automation mode is the recommended socket control mode, with Password mode supported via `config/cmux-socket-password`), refusing loudly and non-retryably on a `cmuxOnly`/unauthenticated socket.
 A TUIOS spawn requires TUIOS 0.8.0 or newer, `jq`, `flock`, and an explicit existing session in `SQUAD_TUIOS_SESSION`; it never selects an incidental ambient TUIOS session or creates/restarts one. Every task receives a distinct existing empty, unnamed workspace; optional local `config/tuios-workspace` expresses a preferred number, not a shared destination. See [`tuios-backend.md`](tuios-backend.md#setup) for configuration and limits.
 A herdr-core spawn requires an already-running herdr-core (0.1.22 or newer, protocol generation 1) that passes the adapter's handshake, catalog, and core-identity guard, plus `jq`; it never starts a core, is never auto-detected, and a missing or narrower core refuses by name. See [`herdr-core-backend.md`](herdr-core-backend.md#setup).
-A backend spawn refusal from a missing dependency, version gate, or unauthenticated socket is terminal for that selected backend; Squad surfaces it as a blocker instead of silently retrying another backend.
+A backend spawn refusal from a missing dependency, version gate, or unauthenticated socket is one of the terminal refusals described above, surfaced as a blocker.
 Task meta records `backend=` only for a non-default backend; an absent `backend=` means `tmux`, preserving existing default-path meta files.
 Every new task records `endpoint_task_id=` as the cleanup binding between the metadata filename and its opaque runtime endpoint.
 A herdr task additionally records `herdr_session=`, `herdr_workspace_id=`, `herdr_tab_id=`, and `herdr_pane_id=`.
@@ -638,6 +647,7 @@ SQUAD_BACKEND_ORCA_COMPOSER_LINES=200  # orca-only: terminal-read lines scanned 
 SQUAD_BACKEND_ORCA_IDLE_RE='^Type a message\.\.\.$'  # orca-only: empty-composer placeholder regex after border/prompt stripping
 SQUAD_ZELLIJ_SESSION=Squad  # zellij-only: named session for normal backend ops and test isolation (docs/zellij-backend.md)
 SQUAD_TUIOS_SESSION=       # tuios-only: explicit existing session for backend operations (docs/tuios-backend.md)
+SQUAD_TUIOS_WORKSPACE_WAIT_SECS=120  # tuios-only: seconds a dispatch waits in this session's workspace queue before refusing; 0 disables (docs/tuios-backend.md)
 SQUAD_BACKEND_TUIOS_COMPOSER_LINES=30  # tuios-only: pane tail lines captured to locate the composer frame
 SQUAD_BACKEND_TUIOS_COMPOSER_FOOTER_MAX=4  # tuios-only: footer rows tolerated below the composer frame before the read degrades to unknown
 SQUAD_BACKEND_TUIOS_COMPOSER_ROWS_MAX=12  # tuios-only: maximum editor rows admitted between the frame's two borders

@@ -70,7 +70,7 @@ fm_backend_tmux_container_ensure() {
   if [ -n "${TMUX:-}" ]; then
     tmux display-message -p '#S'
   else
-    tmux has-session -t Squad 2>/dev/null || tmux new-session -d -s Squad
+    tmux has-session -t Squad 2>/dev/null || tmux new-session -d -s Squad 3>&-
     printf 'Squad'
   fi
 }
@@ -94,7 +94,7 @@ fm_backend_tmux_create_task() {  # <session> <window-name> <proj-abs> -> prints 
   local ses=$1 wname=$2 proj_abs=$3 wid
   if tmux list-windows -t "$ses" -F '#{window_name}' | grep -qx "$wname"; then
     echo "error: window $ses:$wname already exists" >&2
-    return 1
+    return 3
   fi
   wid=$(tmux new-window -dP -F '#{window_id}' -t "$ses:" -n "$wname" -c "$proj_abs") || return 1
   tmux set-window-option -t "$wid" automatic-rename off 2>/dev/null || true

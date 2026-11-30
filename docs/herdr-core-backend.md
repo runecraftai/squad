@@ -40,7 +40,8 @@ The listener probe is a unix-socket connect by a client that cannot start anythi
 `hc` answers in HTTP/0.9 - raw JSON-RPC lines, no HTTP framing - and keeps the connection open afterwards, so the curl probe asks for HTTP/0.9 and accepts the exchange when any response bytes arrive, not when curl exits 0.
 A reply-less exit, a connect timeout, or a refused connection therefore proves nothing and refuses.
 That check runs before the version handshake, before the first `get`, and before every write, so no path in this backend can start a core.
-When the core is absent, the task is a blocker: bring the core up and retry, or spawn on another backend.
+When the core is absent, the task is a blocker: bring the core up and retry.
+When `config/backend` or `SQUAD_BACKEND` selects herdr-core, the refusal is recorded and no other backend takes the mission ([`configuration.md`](configuration.md#runtime-backend-configbackend--squad_backend) owns that rule).
 `tests/sq-backend-herdr-core.test.sh` pins the rule by asserting zero `hc` invocations on a session with no socket and on a session whose socket file is stale, and the lab proves the same against a real missing core.
 
 ## The version and protocol guard
