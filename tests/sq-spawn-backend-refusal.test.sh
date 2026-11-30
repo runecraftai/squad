@@ -188,7 +188,7 @@ make_case() {
   home="$case_dir/home"
   proj="$case_dir/project"
   wt="$case_dir/wt"
-  mkdir -p "$home/data/$id" "$home/projects" "$home/state" "$home/config" "$case_dir/runtime"
+  mkdir -p "$home/data/$id" "$home/projects" "$home/state" "$home/config" "$case_dir/runtime" "$case_dir/tmp"
   printf 'tuios\n' > "$home/config/backend"
   printf '2\n' > "$home/config/tuios-workspace"
   printf 'codex\n' > "$home/config/crew-harness"
@@ -214,7 +214,7 @@ run_spawn() {
   SQUAD_ROOT_OVERRIDE='' SQUAD_BASE="$HOME_DIR" \
     SQUAD_STATE_OVERRIDE="$HOME_DIR/state" SQUAD_DATA_OVERRIDE="$HOME_DIR/data" \
     SQUAD_PROJECTS_OVERRIDE="$HOME_DIR/projects" SQUAD_CONFIG_OVERRIDE="$HOME_DIR/config" \
-    XDG_RUNTIME_DIR="$CASE_DIR/runtime" SQUAD_SPAWN_NO_GUARD=1 SQUAD_TUIOS_SESSION=owned \
+    XDG_RUNTIME_DIR="$CASE_DIR/runtime" TMPDIR="$CASE_DIR/tmp" SQUAD_SPAWN_NO_GUARD=1 SQUAD_TUIOS_SESSION=owned \
     SQUAD_TUIOS_WORKSPACE_WAIT_SECS="$wait_secs" \
     SQUAD_FAKE_TUIOS_LOG="$CASE_DIR/tuios.log" \
     SQUAD_FAKE_TUIOS_HELDFILE="$CASE_DIR/held" \
@@ -356,10 +356,63 @@ test_refusal_record_clears_when_the_configured_backend_serves_again() {
   pass 'a refusal record clears when the configured backend serves the next dispatch'
 }
 
+# Clause (b), preflight: a refusal before the endpoint window (here the configured
+# backend is not a backend this build can run) is as durable as an endpoint
+# refusal. It must write the record and leave no capture file in TMPDIR, and a
+# hand-passed --backend tmux must still be refused with tmux never invoked.
+test_preflight_refusal_is_recorded_and_leaves_no_capture() {
+  local rec id out status leftovers
+  id=backend-preflight-refusal
+  rec=$(make_case preflight-refusal "$id" '')
+  read_case "$rec"
+  printf 'nosuchbackend\n' > "$HOME_DIR/config/backend"
+
+  out=$(run_spawn "$id" 1 0)
+  status=$?
+  [ "$status" -ne 0 ] || fail "an unsupported configured backend must stop the dispatch: $out"
+  assert_present "$HOME_DIR/state/.backend-refusal" 'a preflight refusal must leave a durable record'
+  assert_grep 'backend=nosuchbackend' "$HOME_DIR/state/.backend-refusal" \
+    'the preflight record must name the refusing backend'
+  leftovers=("$CASE_DIR"/tmp/sq-spawn-backend.*)
+  [ ! -e "${leftovers[0]}" ] || fail 'a preflight refusal must not leave its capture file behind'
+
+  out=$(run_spawn "$id" 1 0 --backend tmux)
+  status=$?
+  [ "$status" -ne 0 ] || fail 'a divergent backend must be refused while the preflight refusal stands'
+  [ "$(tmux_invocations)" = 0 ] || fail 'the substituting backend must never be invoked after a preflight refusal'
+  pass 'a preflight refusal records the backend, leaves no capture file and blocks a substitute'
+}
+
+# Clause (b), task-owned: a failure in the task's own endpoint setup - here the
+# TUIOS label of this very task already names a window - stops the dispatch but
+# records nothing. The backend did not refuse, so no backend is locked out and no
+# backend-specific next action is written.
+test_task_owned_endpoint_failure_is_not_recorded_as_a_refusal() {
+  local rec id out status
+  id=backend-task-owned-label
+  rec=$(make_case task-owned-label "$id" '')
+  read_case "$rec"
+  printf '3\n' > "$CASE_DIR/workspace"
+  printf 'sq-%s\n' "$id" > "$CASE_DIR/workspace-name"
+  : > "$CASE_DIR/window"
+
+  out=$(run_spawn "$id" 1 0)
+  status=$?
+  [ "$status" -ne 0 ] || fail 'a task-owned endpoint failure must stop the dispatch'
+  assert_contains "$out" "TUIOS task label 'sq-$id' already exists" \
+    'the dispatch must report the task-owned label collision'
+  assert_absent "$HOME_DIR/state/.backend-refusal" 'a task-owned endpoint failure must not record a backend refusal'
+  assert_not_contains "$out" 'next action:' 'a task-owned endpoint failure must not print a backend next action'
+  assert_absent "$HOME_DIR/state/$id.meta" 'a stopped dispatch must publish no task record'
+  pass 'a task-owned endpoint failure stops the dispatch without recording a backend refusal'
+}
+
 test_refused_configured_backend_is_recorded
 test_divergent_backend_is_refused_while_the_refusal_stands
 test_divergence_without_a_refusal_is_recorded_not_silent
 test_held_workspace_waits_in_the_configured_backend
 test_refusal_record_clears_when_the_configured_backend_serves_again
+test_preflight_refusal_is_recorded_and_leaves_no_capture
+test_task_owned_endpoint_failure_is_not_recorded_as_a_refusal
 
 echo "# all sq-spawn-backend-refusal tests passed"

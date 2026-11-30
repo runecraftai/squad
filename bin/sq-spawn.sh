@@ -744,6 +744,19 @@ spawn_backend_refusal_capture_end() {
   SPAWN_BACKEND_CAPTURE_ARMED=0
 }
 
+spawn_backend_refusal_task_owned() {
+  SPAWN_BACKEND_CAPTURE_ARMED=0
+}
+
+spawn_backend_refusal_backend_owned() {
+  SPAWN_BACKEND_CAPTURE_ARMED=$SPAWN_BACKEND_CAPTURE_ACTIVE
+}
+
+spawn_backend_preflight_exit() {
+  spawn_backend_refusal_settle 1 || true
+  exit 1
+}
+
 # spawn_backend_refusal_settle: turn a finished dispatch into the durable
 # record. Called last in the EXIT trap, after every cleanup warning, because it
 # consumes the captured stderr.
@@ -852,28 +865,28 @@ if [ -n "$BACKEND_DIVERGED_FROM" ]; then
   echo "NOTICE: backend=$BACKEND diverges from the configured backend=$BACKEND_DIVERGED_FROM; this is a per-task override, legal only under current authority for this exact task, and the divergence is recorded with the task" >&2
 fi
 spawn_backend_refusal_capture_begin
-fm_backend_validate_spawn "$BACKEND" || exit 1
-fm_backend_source "$BACKEND" || exit 1
+fm_backend_validate_spawn "$BACKEND" || spawn_backend_preflight_exit
+fm_backend_source "$BACKEND" || spawn_backend_preflight_exit
 if [ "$BACKEND" = orca ] && [ "$KIND" = xo ]; then
   echo "error: backend=orca does not support --xo spawns yet" >&2
-  exit 1
+  spawn_backend_preflight_exit
 fi
 if [ "$BACKEND" = cmux ] && [ "$KIND" = xo ]; then
   echo "error: backend=cmux does not support --xo spawns yet" >&2
-  exit 1
+  spawn_backend_preflight_exit
 fi
 if [ "$BACKEND" = tuios ] && [ "$KIND" = xo ]; then
   echo "error: backend=tuios does not support --xo spawns yet" >&2
-  exit 1
+  spawn_backend_preflight_exit
 fi
 if [ "$BACKEND" = herdr-core ] && [ "$KIND" = xo ]; then
   echo "error: backend=herdr-core does not support --xo spawns yet" >&2
-  exit 1
+  spawn_backend_preflight_exit
 fi
 ORCA_HOST_WORKSPACE_ID=
 if [ "$BACKEND" = orca ]; then
-  fm_backend_orca_runtime_check || exit 1
-  ORCA_HOST_WORKSPACE_ID=$(fm_backend_orca_host_workspace "$SQUAD_BASE") || exit 1
+  fm_backend_orca_runtime_check || spawn_backend_preflight_exit
+  ORCA_HOST_WORKSPACE_ID=$(fm_backend_orca_host_workspace "$SQUAD_BASE") || spawn_backend_preflight_exit
 fi
 # Preflight ends here: everything after this point that can still refuse is the
 # task's own setup, not the backend's.
@@ -2285,17 +2298,19 @@ case "$BACKEND" in
       if [ -e "$HERDR_PRESENTATION_JOURNAL" ] || [ -L "$HERDR_PRESENTATION_JOURNAL" ]; then
         fm_backend_herdr_server_ensure "$HERDR_SES" || {
           echo "error: herdr presentation recovery could not ensure its exact named session" >&2
+          spawn_backend_refusal_task_owned
           exit 1
         }
         spawn_herdr_presentation_order_lock_acquire "$HERDR_SES" || {
           echo "error: herdr presentation recovery could not acquire its session lock; refusing a concurrent resume" >&2
+          spawn_backend_refusal_task_owned
           exit 1
         }
         if [ -e "$STATE/$ID.meta" ] || [ -L "$STATE/$ID.meta" ]; then
-          herdr_projection_existing_meta_allows_flat "$STATE/$ID.meta" || exit 1
+          herdr_projection_existing_meta_allows_flat "$STATE/$ID.meta" || { spawn_backend_refusal_task_owned; exit 1; }
         fi
         fm_backend_herdr_projection_recovery_allows_flat \
-          "$HERDR_SES" "$HERDR_PRESENTATION_JOURNAL" "$ID" || exit 1
+          "$HERDR_SES" "$HERDR_PRESENTATION_JOURNAL" "$ID" || { spawn_backend_refusal_task_owned; exit 1; }
         if [ "${HERDR_RECOVERY_BACKEND:-}" = herdr ]; then
           set +e
           SQUAD_BASE="$HERDR_LABEL_HOME" fm_backend_herdr_projection_reclaim_task \
@@ -2319,7 +2334,7 @@ case "$BACKEND" in
             2)
               spawn_herdr_presentation_order_lock_release
               ;;
-            *) exit 1 ;;
+            *) spawn_backend_refusal_task_owned; exit 1 ;;
           esac
         else
           spawn_herdr_presentation_order_lock_release
@@ -2346,13 +2361,13 @@ case "$BACKEND" in
             0) HERDR_PARENT_WORKSPACE_ID=$SQUAD_BACKEND_HERDR_LAUNCHER_WORKSPACE_ID ;;
             2) HERDR_PARENT_WORKSPACE_ID=$(fm_backend_herdr_projection_parent_workspace_exact \
                  "$HERDR_SES" "$HERDR_PARENT_LABEL" 2>/dev/null || true) ;;
-            *) spawn_herdr_presentation_order_lock_release; exit 1 ;;
+            *) spawn_herdr_presentation_order_lock_release; spawn_backend_refusal_task_owned; exit 1 ;;
           esac
           if [ -z "$HERDR_PARENT_WORKSPACE_ID" ]; then
             echo "warning: herdr presentation parent is absent or ambiguous; using the ordinary flat layout without projection" >&2
             spawn_herdr_presentation_order_lock_release
           else
-            HERDR_PROJECTION_ID=$(fm_backend_herdr_projection_journal_create "$STATE" "$ID") || exit 1
+            HERDR_PROJECTION_ID=$(fm_backend_herdr_projection_journal_create "$STATE" "$ID") || { spawn_backend_refusal_task_owned; exit 1; }
             HERDR_PROJECTION_LABEL=$(fm_backend_herdr_projection_workspace_label "$ID" "$HERDR_PROJECTION_ID")
             if ! SQUAD_BASE="$HERDR_LABEL_HOME" fm_backend_herdr_projection_create_task \
               "$PROJ_ABS" "$HERDR_PROJECTION_LABEL" "$W"; then
@@ -2362,6 +2377,7 @@ case "$BACKEND" in
                 HERDR_PROJECTION_ABORT_TASK_PANE=$SQUAD_BACKEND_HERDR_PROJECTION_PANE_ID
                 HERDR_PROJECTION_ABORT_SEEDED_PANE=$SQUAD_BACKEND_HERDR_PROJECTION_SEEDED_PANE_ID
               fi
+              spawn_backend_refusal_task_owned
               exit 1
             fi
             HERDR_PROJECTED=1
@@ -2451,10 +2467,15 @@ EOF
       RELAUNCH_WINDOW_REUSED=1
       TUIOS_WORKSPACE_ID=$(fm_backend_tuios_workspace_for_window "$TUIOS_SES" "$TUIOS_WINDOW_ID") || {
         echo 'error: TUIOS task workspace provenance could not be read' >&2
+        spawn_backend_refusal_task_owned
         exit 1
       }
     else
-      TUIOS_TASK_IDS=$(fm_backend_tuios_create_task "$TUIOS_SES" "$W" "$PROJ_ABS") || exit 1
+      TUIOS_TASK_IDS=$(fm_backend_tuios_create_task "$TUIOS_SES" "$W" "$PROJ_ABS") || {
+        rc=$?
+        [ "$rc" -ne 3 ] || spawn_backend_refusal_task_owned
+        exit 1
+      }
       TUIOS_ABORT_CLEANUP=1
       read -r TUIOS_WINDOW_ID TUIOS_WORKSPACE_ID <<EOF || true
 $TUIOS_TASK_IDS
@@ -2496,6 +2517,7 @@ EOF
     T="$CMUX_WORKSPACE_ID:$CMUX_SURFACE_ID"
     ;;
   orca)
+    spawn_backend_refusal_task_owned
     set +e
     ORCA_WT_RAW=$(fm_backend_orca_worktree_create "$PROJ_ABS" "$W")
     ORCA_WT_STATUS=$?
@@ -2521,6 +2543,7 @@ EOF
       fm_backend_orca_close "$ORCA_TERMINAL" || exit 1
       ORCA_TERMINAL=
     fi
+    spawn_backend_refusal_backend_owned
     ORCA_TERMINAL=$(fm_backend_orca_terminal_create "$ORCA_HOST_WORKSPACE_ID" "$W") || exit 1
     ORCA_MISSION_TAB=$ORCA_TERMINAL
     T="$ORCA_TERMINAL"

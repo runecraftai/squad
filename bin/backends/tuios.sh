@@ -1626,7 +1626,7 @@ fm_backend_tuios_create_task() {  # <session> <task-label> <cwd> -> opaque windo
     [.windows[] | select((tlabels | index($label)) != null)] | length > 0
   ' >/dev/null; then
     echo "error: TUIOS task label '$label' already exists in '$session'; close that window or use the recorded task's recovery path" >&2
-    return 1
+    return 3
   fi
   workspace=$(fm_backend_tuios_allocate_workspace "$session") || return 1
   fm_backend_tuios_name_workspace "$session" "$workspace" "$label" || {
