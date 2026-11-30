@@ -143,10 +143,8 @@ record_external_wait() {  # <axi-output>
   grep -qxF -- "$decl" "$STATUS" 2>/dev/null || return 0
   status=$(scalar "$SQ_DRILL_RUN_OUT" status)
   outcome=$(scalar "$SQ_DRILL_RUN_OUT" outcome)
-  case "$status:$outcome" in
-    *:failed|*:cancelled|failed:*|cancelled:*)
-      line="failed: drill CI monitor ended: run $run ${status:-unknown}${outcome:+/$outcome}" ;;
-    *:passed|*:checks-passed|completed:*) line="done: drill CI monitor ended: run $run merged or closed" ;;
+  case "$outcome" in
+    passed|checks-passed) line="done: drill CI monitor ended: run $run merged or closed" ;;
     *) line="failed: drill CI monitor ended: run $run ${status:-unknown}${outcome:+/$outcome}" ;;
   esac
   grep -qxF -- "$line" "$STATUS" 2>/dev/null && return 0

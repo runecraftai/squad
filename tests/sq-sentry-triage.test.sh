@@ -115,8 +115,9 @@ SH
 # Prime <file>'s .seen-* suppressor so the per-poll signal scan treats a
 # just-created or just-backdated turn-ended marker as already seen. A .turn-ended
 # marker is a wake NOTIFICATION keyed on its PAIRED status signature
-# (bin/sq-sentry.sh's signal_wake_sig), not on its own size:mtime, so that is the
-# value its marker must hold. Busy-expiry fixtures create/backdate turn-ended
+# (bin/sq-sentry.sh's signal_wake_sig) while the status log's last line is
+# commander-relevant, and otherwise on its own size:mtime; that is the value its
+# marker must hold. Busy-expiry fixtures create/backdate turn-ended
 # directly (there is no real harness touching it), so without this the marker's own
 # first sighting would fire an unrelated "signal:" wake and mask the static-busy
 # assertion under test. Call again after any further touch/set_mtime on the same
@@ -126,7 +127,7 @@ prime_turnend_seen() {  # <file>
   dir=$(dirname "$f")
   task=$(basename "$f"); task=${task%.turn-ended}
   status="$dir/$task.status"
-  if [ -e "$status" ]; then sig=$(seen_sig "$status"); else sig=absent; fi
+  if status_is_commander_relevant "$(last_status_line "$status")"; then sig=$(seen_sig "$status"); else sig=$(seen_sig "$f"); fi
   printf '%s' "$sig" > "$dir/.seen-$(basename "$f" | tr '.' '_')"
 }
 
@@ -764,8 +765,8 @@ test_turn_ended_one_wake_per_status_state() {
 # --- a turn-end absorbed as working still surfaces once it stops working --------
 # The status pairing must not weaken the swallowed-finish guard: a worker that wrote
 # "working:" (absorbed while its pipeline runs) and then ends its turn with no new
-# status, now no longer provably working, must wake Squad once. Only a surfaced wake
-# settles the paired state, so the further touches of that state stay absorbed.
+# status, now no longer provably working, must wake Squad once, and each later stop
+# with a non-commander-relevant status still wakes Squad, as it did before the pairing.
 
 test_turn_ended_working_then_stopped_surfaces_once() {
   local dir state fakebin out pid
@@ -795,12 +796,60 @@ test_turn_ended_working_then_stopped_surfaces_once() {
   : > "$out"
   watch_bg "$state" "$fakebin" "$out"
   pid=$!
-  if wait_for_exit "$pid" 25; then
-    fail "a further touch of the surfaced unchanged status state woke Squad again: $(cat "$out")"
-  fi
-  reap "$pid"
-  [ ! -s "$out" ] || fail "a further touch of the surfaced unchanged status state printed a wake: $(cat "$out")"
-  pass "a turn-end absorbed as working surfaces once when the crew stops working, then stays absorbed"
+  wait_for_exit "$pid" 40 || { reap "$pid"; fail "a further turn-end under a non-commander-relevant status did not surface, as before the pairing: $(cat "$out")"; }
+  pass "a turn-end absorbed as working surfaces when the crew stops working, and each later stop surfaces too"
+}
+
+# --- a turn-end is paired only while its status is commander-relevant ------------
+# The pairing is the storm fix for a finished delivery (a done: line). Any other
+# status must keep the swallowed-finish guard exactly as strong as before: a surfaced
+# non-commander-relevant status write must not settle the turn-end's marker, so a
+# later turn-end that stops without a new status still surfaces.
+
+test_turn_ended_after_surfaced_working_status_surfaces() {
+  local dir state fakebin out pid
+  dir=$(make_case turn-ended-surfaced-working); state="$dir/state"; fakebin="$dir/fakebin"; out="$dir/watch.out"
+  printf 'id=task\n' > "$state/task.meta"
+  # The crew is not provably working, so the working: note itself is the wake.
+  export SQUAD_FAKE_CREW_STATE='state: unknown · source: none · no current-state source available'
+  printf 'working: compiling step 2\n' > "$state/task.status"
+  : > "$state/task.turn-ended"
+  watch_bg "$state" "$fakebin" "$out"
+  pid=$!
+  wait_for_exit "$pid" 40 || { reap "$pid"; fail "a surfaced working: status did not wake Squad"; }
+  grep -F "$state/task.status" "$out" >/dev/null || fail "surfaced working: status was not named: $(cat "$out")"
+  : > "$state/task.turn-ended"
+  set_mtime "$(( $(date +%s) + 40 ))" "$state/task.turn-ended"
+  : > "$out"
+  watch_bg "$state" "$fakebin" "$out"
+  pid=$!
+  wait_for_exit "$pid" 40 || { reap "$pid"; fail "a turn-end that stopped with no new status after a surfaced working: was swallowed"; }
+  grep -F "signal: $state/task.turn-ended" "$out" >/dev/null \
+    || fail "the swallowed-finish turn-end did not name the turn-end signal: $(cat "$out")"
+  pass "a surfaced non-commander-relevant status does not swallow a later stopped turn-end"
+}
+
+test_turn_ended_without_status_surfaces_each_touch() {
+  local dir state fakebin out pid
+  dir=$(make_case turn-ended-no-status); state="$dir/state"; fakebin="$dir/fakebin"; out="$dir/watch.out"
+  printf 'id=task\n' > "$state/task.meta"
+  export SQUAD_FAKE_CREW_STATE='state: unknown · source: none · no current-state source available'
+  : > "$state/task.turn-ended"
+  watch_bg "$state" "$fakebin" "$out"
+  pid=$!
+  wait_for_exit "$pid" 40 || { reap "$pid"; fail "the first status-less turn-end did not surface"; }
+  local i
+  for i in 1 2; do
+    : > "$state/task.turn-ended"
+    set_mtime "$(( $(date +%s) + i * 40 ))" "$state/task.turn-ended"
+    : > "$out"
+    watch_bg "$state" "$fakebin" "$out"
+    pid=$!
+    wait_for_exit "$pid" 40 || { reap "$pid"; fail "status-less turn-end touch $i was swallowed: $(cat "$out")"; }
+    grep -F "signal: $state/task.turn-ended" "$out" >/dev/null \
+      || fail "status-less turn-end touch $i did not name the turn-end signal: $(cat "$out")"
+  done
+  pass "each status-less turn-end touch of a stopped crew surfaces"
 }
 
 # --- a turn-end whose task record is gone is dropped, not surfaced -------------
@@ -4887,6 +4936,8 @@ test_turn_ended_provably_working_absorbed
 test_turn_ended_not_working_surfaced
 test_turn_ended_one_wake_per_status_state
 test_turn_ended_working_then_stopped_surfaces_once
+test_turn_ended_after_surfaced_working_status_surfaces
+test_turn_ended_without_status_surfaces_each_touch
 test_orphan_turn_ended_dropped
 test_orphan_signal_dropped_inside_grace
 test_turn_ended_compaction_without_status_surfaced

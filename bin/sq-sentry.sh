@@ -1062,8 +1062,9 @@ retire_terminal_agentless_signal() {  # <signal-file>
 # supervises: it is dropped with its .seen-* marker here, so a late turn-end
 # touch cannot keep waking Squad for a task that no longer exists.
 #
-# The wake signature of a .turn-ended marker is its PAIRED status signature, not
-# the marker's own size:mtime (see signal_wake_sig).
+# The wake signature of a .turn-ended marker is its PAIRED status signature only
+# while that status's last line is commander-relevant; otherwise it is the
+# marker's own size:mtime (see signal_wake_sig).
 #
 # Why: a .status file carries state - any append is news. A .turn-ended marker is
 # a wake NOTIFICATION whose only information is "a turn ended while the status log
@@ -1080,10 +1081,10 @@ signal_wake_sig() {  # <signal-file>
   case "$base" in
     *.turn-ended)
       task=${base%.turn-ended}
-      if [ -e "$STATE/$task.status" ]; then
+      if status_is_commander_relevant "$(last_status_line "$STATE/$task.status")"; then
         stat_sig "$STATE/$task.status"
       else
-        printf 'absent'
+        stat_sig "$f"
       fi
       ;;
     *) stat_sig "$f" ;;
@@ -1094,9 +1095,9 @@ signal_wake_sig() {  # <signal-file>
 # time (the touch identity) and its wake signature (the paired status signature
 # for a .turn-ended marker). An absorbed entry advances only its own marker, so a
 # later touch is classified again exactly as before. A surfaced entry advances its
-# wake signature, and a surfaced .status write also settles the turn-end marker
-# of the same status state: the harness turn-end hook lands right after it, and
-# that trailing touch is the same state, never a second wake.
+# wake signature, and a surfaced commander-relevant .status write also settles the
+# turn-end marker of the same status state: the harness turn-end hook lands right
+# after it, and that trailing touch is the same state, never a second wake.
 mark_signal_absorbed() {  # <seen-file> <sig> <signal-file>
   printf '%s' "${2%%|*}" > "$1"
 }
@@ -1105,7 +1106,9 @@ mark_signal_surfaced() {  # <seen-file> <sig> <signal-file>
   printf '%s' "${2#*|}" > "$1"
   case "${3##*/}" in
     *.status)
-      printf '%s' "${2#*|}" > "$STATE/.seen-$(basename "${3%.status}.turn-ended" | tr '.' '_')"
+      if status_is_commander_relevant "$(last_status_line "$3")"; then
+        printf '%s' "${2#*|}" > "$STATE/.seen-$(basename "${3%.status}.turn-ended" | tr '.' '_')"
+      fi
       ;;
   esac
 }

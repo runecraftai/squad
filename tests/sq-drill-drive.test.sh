@@ -30,6 +30,7 @@ if [ "${1:-}" = runs ]; then
   [ -e "$RECOVERY_TEST/ended-ok" ] && st=completed
   [ -e "$RECOVERY_TEST/ended-bad" ] && st=failed
   [ -e "$RECOVERY_TEST/ended-completed-failed" ] && st=completed
+  [ -e "$RECOVERY_TEST/ended-completed-empty" ] && st=completed
   printf '%s feature %s\n' "$st" "$RECOVERY_HEAD"
   exit 0
 fi
@@ -65,8 +66,9 @@ case "$2" in
       [ -e "$RECOVERY_TEST/ended-ok" ] && st=completed
       [ -e "$RECOVERY_TEST/ended-bad" ] && st=failed oc=failed
       [ -e "$RECOVERY_TEST/ended-completed-failed" ] && st=completed oc=failed
+      [ -e "$RECOVERY_TEST/ended-completed-empty" ] && st=completed oc=
       printf 'run:\n  id: run-1\n  status: %s\n  branch: feature\n  head: %s\n' "$st" "$RECOVERY_HEAD"
-      [ "$st" = running ] || printf 'outcome: %s\n' "$oc"
+      [ "$st" = running ] || [ -z "$oc" ] || printf 'outcome: %s\n' "$oc"
       exit 0
     fi
     printf 'run:\n  id: %s\n  status: failed\n  branch: %s\n' "$4" "${RUN_BRANCH:-feature}"
@@ -323,3 +325,15 @@ assert_grep 'failed: drill CI monitor ended: run run-1 completed/failed' "$SQUAD
 expect_code 0 "$(grep -c '^done: drill CI monitor ended' "$SQUAD_BASE/state/probe.status")" \
   'a failed completed run is never reported as done'
 pass 'a completed run with a failed outcome is reported with its reason'
+
+# --- a completed run with no reported outcome is never reported as delivered ----
+reset_case wait
+rm -f "$TMP/ended-ok" "$TMP/ended-bad" "$TMP/ended-completed-failed" "$TMP/ended-completed-empty"
+drive run --intent intent
+: > "$TMP/ended-completed-empty"
+drive run --intent intent
+assert_grep 'failed: drill CI monitor ended: run run-1 completed' "$SQUAD_BASE/state/probe.status" \
+  'a completed run with no outcome is reported as a failure with its status'
+expect_code 0 "$(grep -c '^done: drill CI monitor ended' "$SQUAD_BASE/state/probe.status")" \
+  'a completed run with no outcome is never reported as done'
+pass 'a completed run without a passed outcome is reported as a failure'
