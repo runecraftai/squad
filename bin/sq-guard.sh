@@ -171,9 +171,14 @@ sentry_down_reason=$SQUAD_SENTRY_VERDICT_REASON
 # for the sentry-down banner above. Suppressed while supervision is unhealthy:
 # the sentry-down banner owns that report, and the record may outlive its sentry.
 guard_event_path_degraded_line() {
-  if [ "$sentry_healthy" = true ] && fm_event_path_degraded_desc "$STATE" "$GRACE"; then
+  local parked_desc
+  [ "$sentry_healthy" = true ] || return 0
+  if fm_event_path_degraded_desc "$STATE" "$GRACE"; then
     echo "WARNING: supervision DEGRADED - $SQUAD_EVENT_PATH_DESC." >&2
   fi
+  while IFS= read -r parked_desc; do
+    [ -n "$parked_desc" ] && echo "WARNING: supervision DEGRADED - $parked_desc." >&2
+  done < <(fm_event_path_parked_descs "$STATE" "$GRACE")
 }
 
 if [ "$needed" = false ]; then

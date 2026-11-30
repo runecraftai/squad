@@ -956,4 +956,58 @@ fm_write_meta "$STATE_DIR/tk33.meta" "window=owned:w1" "backend=tuios" "kind=str
 probe_reason_run tuios:owned probe-diag-7c2
 pass "capability probe: a failing herdr or tuios probe records its own first stderr line as the reason and on the guard line"
 
+# --- case 11: a degraded key keeps the unit out of all-clear while its windows live
+
+reset_state
+record_live_sentry || fail "could not record a live sentry for the parked-key case"
+fm_write_meta "$STATE_DIR/tk51.meta" "window=default:wG:pQ" "backend=herdr" "kind=strike"
+EVENT_CAP_FAIL_MAX=1
+EVENT_CAP_RETRY_BASE_SECS=60
+EVENT_CAP_RETRY_MAX_SECS=60
+PARKED_FILE="$STATE_DIR/.event-path-parked"
+: > "$TMP/wtcalls"
+: > "$TMP/ev.err"
+# shellcheck disable=SC2329 # Runtime overrides called by the isolated sentry.
+fm_backend_events_capable() { return 0; }
+# shellcheck disable=SC2329 # Runtime overrides called by the isolated sentry.
+fm_backend_wait_transition() {
+  printf 'WT %s\n' "$1" >> "$TMP/wtcalls"
+  if [ "$1" = herdr ]; then printf 'herdr socket refused\n' >&2; return 2; fi
+  return 1
+}
+run_events "$TMP/ev.err" 1
+[ -e "$EVENT_RECORD" ] || fail "the parked-key case must first reach the herdr degraded state"
+
+fm_write_meta "$STATE_DIR/tk50.meta" "window=owned:w1" "backend=tuios" "kind=strike"
+event_wait_or_sleep 2>> "$TMP/ev.err"
+[ -e "$PARKED_FILE" ] && grep -q '^herdr:default|' "$PARKED_FILE" \
+  || fail "a push-target move must park the herdr degradation while its windows remain: $(cat "$PARKED_FILE" 2>/dev/null || echo 'no parked record')"
+[ ! -e "$EVENT_RECORD" ] || fail "the active tuios key must not inherit the herdr record: $(cat "$EVENT_RECORD")"
+case "$(run_guard)" in
+  *'herdr:default event path is disabled'*) : ;;
+  *) fail "a parked herdr degradation with live windows must keep the guard DEGRADED: '$(run_guard)'" ;;
+esac
+grep -q 'CLOSED' "$TMP/ev.err" && fail "a key still holding windows must not be closed: $(cat "$TMP/ev.err")"
+
+rm -f "$STATE_DIR/tk50.meta"
+event_wait_or_sleep 2>> "$TMP/ev.err"
+[ -e "$EVENT_RECORD" ] || fail "switching back to the still-degraded herdr key must resume its degradation"
+[ ! -e "$PARKED_FILE" ] || fail "a resumed key must leave the parked set: $(cat "$PARKED_FILE")"
+case "$(run_guard)" in
+  *DEGRADED*) : ;;
+  *) fail "a resumed herdr degradation must keep the guard DEGRADED" ;;
+esac
+
+fm_write_meta "$STATE_DIR/tk50.meta" "window=owned:w1" "backend=tuios" "kind=strike"
+event_wait_or_sleep 2>> "$TMP/ev.err"
+[ -e "$PARKED_FILE" ] || fail "the herdr degradation must park again when the push target moves"
+rm -f "$STATE_DIR/tk50.meta" "$STATE_DIR/tk51.meta"
+: > "$TMP/ev.err"
+event_wait_or_sleep 2>> "$TMP/ev.err"
+grep -q 'CLOSED' "$TMP/ev.err" || fail "a parked key whose windows are gone must close loudly: $(cat "$TMP/ev.err")"
+grep -q 'herdr:default' "$TMP/ev.err" || fail "the closing line must name the key: $(cat "$TMP/ev.err")"
+[ ! -e "$PARKED_FILE" ] || fail "a closed parked key must be dropped from the set"
+[ -z "$(run_guard)" ] || fail "a closed parked key must leave the guard surface silent: '$(run_guard)'"
+pass "event_wait_or_sleep: a degraded key stays DEGRADED on the guard while its windows remain after a push-target move, and closes loudly once they are gone"
+
 echo "# sq-supervision-events.test.sh: all assertions passed"

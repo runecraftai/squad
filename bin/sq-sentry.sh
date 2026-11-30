@@ -1352,6 +1352,54 @@ event_path_close() {
   event_path_clear
 }
 
+# event_path_switch_key <old-key> <new-key> <present-keys>: the push target moved.
+# An open degradation on <old-key> is parked while that key still has push
+# windows, so the guard keeps reporting it; with no windows left it is closed
+# loudly. A degradation parked on <new-key> resumes at once, still degraded.
+event_path_switch_key() {
+  local old=$1 new=$2 present=$3 backend
+  if [ "$_event_cap_degraded" = 1 ] && [ -n "$old" ]; then
+    case "$present" in
+      *" $old "*)
+        fm_event_path_parked_write "$STATE" "$old" "$_event_cap_fails" "$_event_cap_since" "$_event_cap_reason"
+        printf 'sentry: event path %s stays DEGRADED - its push windows remain while %s is the push target\n' \
+          "$old" "$new" >&2
+        event_path_clear
+        ;;
+      *)
+        event_path_close "the push window moved from $old to $new"
+        ;;
+    esac
+  else
+    event_path_close "the push window moved from ${old:-none} to $new"
+  fi
+  if fm_event_path_parked_pop "$STATE" "$new"; then
+    backend=${new%%:*}
+    _event_cap_degraded=1
+    _event_cap_degraded_fails=$EVENT_PATH_PARKED_FAILURES
+    _event_cap_fails=$EVENT_PATH_PARKED_FAILURES
+    _event_cap_since=$EVENT_PATH_PARKED_SINCE
+    _event_cap_reason=$EVENT_PATH_PARKED_REASON
+    _event_cap_confirmed=1
+    _event_cap_backoff=$EVENT_CAP_RETRY_BASE_SECS
+    _event_cap_retry_at=0
+    printf 'sentry: event path DEGRADED - %s is the push target again after %s consecutive event-path failures (%s); retrying now\n' \
+      "$new" "$_event_cap_fails" "$_event_cap_reason" >&2
+    fm_event_path_record_write "$STATE" "$backend" "$_event_cap_fails" "$_event_cap_reason" "$_event_cap_since"
+  fi
+}
+
+# event_path_sweep_parked <present-keys>: a parked key whose push windows are
+# gone is closed loudly and dropped; a parked key that still has windows stays.
+event_path_sweep_parked() {
+  local key
+  while IFS= read -r key; do
+    [ -n "$key" ] || continue
+    printf 'sentry: event path CLOSED - push supervision no longer applies (no push window remains on %s); degradation cleared\n' \
+      "$key" >&2
+  done < <(fm_event_path_parked_sweep "$STATE" "$1")
+}
+
 event_path_clear() {
   [ "$_event_cap_degraded" != 1 ] || fm_event_path_record_clear "$STATE"
   _event_cap_degraded=0
@@ -1407,7 +1455,7 @@ event_cap_schedule_retry() {
 
 event_wait_or_sleep() {
   local w b session first_backend="" first_session="" rec rc now detail errfile probeerr
-  local windows=()
+  local windows=() present=" "
   while IFS= read -r w; do
     b=$(window_backend "$w")
     fm_backend_has_push "$b" || continue
@@ -1417,6 +1465,7 @@ event_wait_or_sleep() {
     # them.
     [ "$(window_kind "$w")" = xo ] && continue
     session=${w%%:*}
+    present="$present$b:$session "
     if [ -z "$first_backend" ]; then first_backend=$b; first_session=$session; fi
     # One socket connection covers one backend+session; a base normally has a
     # single herdr session. A window in a different backend/session stays on the
@@ -1426,6 +1475,8 @@ event_wait_or_sleep() {
     fi
     windows+=("$w")
   done < <(recorded_windows)
+
+  event_path_sweep_parked "$present"
 
   if [ "${#windows[@]}" -eq 0 ]; then
     # No push-capable window on this base: the event path does not apply. A
@@ -1444,14 +1495,16 @@ event_wait_or_sleep() {
   # confirmation (_event_cap_confirmed) is per key. A passed probe confirms the
   # path usable (_event_cap_ok=1).
   if [ "$_event_cap_key" != "$first_backend:$first_session" ]; then
-    event_path_close "the push window moved from ${_event_cap_key:-none} to $first_backend:$first_session"
+    event_path_switch_key "$_event_cap_key" "$first_backend:$first_session" "$present"
     _event_cap_key="$first_backend:$first_session"
     _event_cap_ok=0
     _event_cap_confirmed=0
     if fm_event_path_confirmed_has "$STATE" "$_event_cap_key"; then
       _event_cap_confirmed=1
     fi
-    _event_cap_fails=0
+    if [ "$_event_cap_degraded" != 1 ]; then
+      _event_cap_fails=0
+    fi
   fi
 
   if [ "$_event_cap_ok" != 1 ]; then

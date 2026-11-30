@@ -240,14 +240,137 @@ fm_event_path_degraded_desc() {
   [ "$age" -le "$grace" ] || return 1
   backend=$(fm_event_path_clean "$EVENT_PATH_BACKEND")
   reason=$(fm_event_path_clean "${EVENT_PATH_REASON:-reason unrecorded}")
-  if [ -n "$backend" ]; then
-    # shellcheck disable=SC2034 # Read by callers (sq-guard.sh) after sourcing.
-    SQUAD_EVENT_PATH_DESC=$(printf 'the %s event path is disabled after %s consecutive event-path failures (%s); polling only until it recovers' \
-      "$backend" "$EVENT_PATH_FAILURES" "$reason")
+  # shellcheck disable=SC2034 # Read by callers (sq-guard.sh) after sourcing.
+  SQUAD_EVENT_PATH_DESC=$(fm_event_path_desc_text "$backend" "$EVENT_PATH_FAILURES" "$reason")
+  return 0
+}
+
+# fm_event_path_desc_text <backend-or-key> <failures> <reason>: the one wording
+# every degradation line shares.
+fm_event_path_desc_text() {
+  if [ -n "$1" ]; then
+    printf 'the %s event path is disabled after %s consecutive event-path failures (%s); polling only until it recovers' \
+      "$1" "$2" "$3"
   else
-    # shellcheck disable=SC2034 # Read by callers (sq-guard.sh) after sourcing.
-    SQUAD_EVENT_PATH_DESC=$(printf 'the event path is disabled after %s consecutive event-path failures (%s); polling only until it recovers' \
-      "$EVENT_PATH_FAILURES" "$reason")
+    printf 'the event path is disabled after %s consecutive event-path failures (%s); polling only until it recovers' \
+      "$2" "$3"
   fi
+}
+
+# --- parked degradations ----------------------------------------------------
+#
+# A degradation on a backend:session key that stops being the push target while
+# its push windows still exist is parked, not cleared: the path is still dead
+# for those windows, so the unit must stay out of all-clear. state/.event-path-parked
+# holds one line per parked key, fields separated by "|": key, failures, since,
+# checked (epoch a live sentry last saw the key's windows), reason. Bounded to
+# EVENT_PATH_PARKED_MAX keys, the oldest evicted first. A parked key whose windows
+# are gone is closed loudly by the sentry and dropped; it is never reported by
+# the guard after that.
+EVENT_PATH_PARKED_NAME=.event-path-parked
+EVENT_PATH_PARKED_MAX=8
+
+# fm_event_path_parked_store <state-dir> [line...]: replace the parked set with
+# the given lines, removing the file when none remain.
+fm_event_path_parked_store() {
+  local state=$1 file tmp
+  shift
+  file="$state/$EVENT_PATH_PARKED_NAME"
+  tmp="$file.tmp.$$"
+  if [ "$#" -eq 0 ]; then
+    rm -f "$file" "$tmp" 2>/dev/null || true
+    return 0
+  fi
+  printf '%s\n' "$@" > "$tmp" 2>/dev/null && mv -f "$tmp" "$file" 2>/dev/null
+  rm -f "$tmp" 2>/dev/null || true
+  return 0
+}
+
+# fm_event_path_parked_write <state-dir> <key> <failures> <since> <reason>: park
+# or refresh one key's degradation, evicting the oldest keys past the bound.
+fm_event_path_parked_write() {
+  local state=$1 key failures=$3 since=$4 reason
+  local file k f s c r lines=()
+  key=$(fm_event_path_clean "$2")
+  reason=$(fm_event_path_clean "$5")
+  file="$state/$EVENT_PATH_PARKED_NAME"
+  if [ -e "$file" ]; then
+    while IFS='|' read -r k f s c r || [ -n "$k" ]; do
+      [ -n "$k" ] && [ "$k" != "$key" ] && lines+=("$k|$f|$s|$c|$r")
+    done < "$file" 2>/dev/null
+  fi
+  lines+=("$key|$failures|$since|$(date +%s)|$reason")
+  while [ "${#lines[@]}" -gt "$EVENT_PATH_PARKED_MAX" ]; do
+    lines=("${lines[@]:1}")
+  done
+  fm_event_path_parked_store "$state" "${lines[@]}"
+}
+
+# fm_event_path_parked_sweep <state-dir> <present-keys>: <present-keys> is a
+# space-delimited, space-padded list of the backend:session keys that still have
+# push windows. Entries that still have windows keep their checked epoch fresh;
+# the keys whose windows are gone are printed one per line for the caller to
+# close loudly, and dropped.
+fm_event_path_parked_sweep() {
+  local state=$1 present=$2 file now key failures since checked reason
+  local kept=() closed=()
+  file="$state/$EVENT_PATH_PARKED_NAME"
+  [ -e "$file" ] || return 0
+  now=$(date +%s)
+  while IFS='|' read -r key failures since checked reason || [ -n "$key" ]; do
+    [ -n "$key" ] || continue
+    case "$present" in
+      *" $key "*) kept+=("$key|$failures|$since|$now|$reason") ;;
+      *) closed+=("$key") ;;
+    esac
+  done < "$file" 2>/dev/null
+  fm_event_path_parked_store "$state" ${kept[@]+"${kept[@]}"}
+  [ "${#closed[@]}" -eq 0 ] || printf '%s\n' "${closed[@]}"
+  return 0
+}
+
+# fm_event_path_parked_pop <state-dir> <key>: take one key's parked degradation
+# out of the set, loading EVENT_PATH_PARKED_FAILURES, _SINCE and _REASON. Exit 1
+# when that key is not parked.
+# shellcheck disable=SC2034 # EVENT_PATH_PARKED_* are read by the caller (sq-sentry.sh) after a successful pop.
+fm_event_path_parked_pop() {
+  local state=$1 want=$2 file key failures since checked reason found=0
+  local kept=()
+  EVENT_PATH_PARKED_FAILURES=""
+  EVENT_PATH_PARKED_SINCE=""
+  EVENT_PATH_PARKED_REASON=""
+  file="$state/$EVENT_PATH_PARKED_NAME"
+  [ -e "$file" ] || return 1
+  while IFS='|' read -r key failures since checked reason || [ -n "$key" ]; do
+    [ -n "$key" ] || continue
+    if [ "$found" = 0 ] && [ "$key" = "$want" ]; then
+      found=1
+      EVENT_PATH_PARKED_FAILURES=$failures
+      EVENT_PATH_PARKED_SINCE=$since
+      EVENT_PATH_PARKED_REASON=$reason
+      continue
+    fi
+    kept+=("$key|$failures|$since|$checked|$reason")
+  done < "$file" 2>/dev/null
+  [ "$found" = 1 ] || return 1
+  fm_event_path_parked_store "$state" ${kept[@]+"${kept[@]}"}
+  return 0
+}
+
+# fm_event_path_parked_descs <state-dir> [grace-seconds]: one degradation line per
+# parked key whose live sentry confirmed it within the grace window. Prints
+# nothing when none is current.
+fm_event_path_parked_descs() {
+  local state=$1 grace=${2:-${SQUAD_GUARD_GRACE:-300}} file now key failures since checked reason
+  file="$state/$EVENT_PATH_PARKED_NAME"
+  [ -e "$file" ] || return 0
+  now=$(date +%s)
+  while IFS='|' read -r key failures since checked reason || [ -n "$key" ]; do
+    [ -n "$key" ] || continue
+    case "$checked" in ''|*[!0-9]*) continue ;; esac
+    [ $(( now - checked )) -le "$grace" ] || continue
+    printf '%s\n' "$(fm_event_path_desc_text "$(fm_event_path_clean "$key")" "$failures" \
+      "$(fm_event_path_clean "${reason:-reason unrecorded}")")"
+  done < "$file" 2>/dev/null
   return 0
 }
