@@ -1062,9 +1062,9 @@ retire_terminal_agentless_signal() {  # <signal-file>
 # supervises: it is dropped with its .seen-* marker here, so a late turn-end
 # touch cannot keep waking Squad for a task that no longer exists.
 #
-# The wake signature of a .turn-ended marker is its PAIRED status signature only
-# while that status's last line is commander-relevant; otherwise it is the
-# marker's own size:mtime (see signal_wake_sig).
+# The wake signature of a .turn-ended marker is its PAIRED status signature, the
+# position of the status log's last commander-relevant line, once that line exists;
+# a task with none keeps the marker's own size:mtime (see signal_wake_sig).
 #
 # Why: a .status file carries state - any append is news. A .turn-ended marker is
 # a wake NOTIFICATION whose only information is "a turn ended while the status log
@@ -1075,17 +1075,32 @@ retire_terminal_agentless_signal() {  # <signal-file>
 # to do. Keyed on the paired status signature, those touches describe one state and
 # produce one wake; a genuine state change (merge landing, PR closed, a failure)
 # still changes the signature and wakes once, promptly.
+status_commander_sig() {  # <status-file> -> "cr:<position>" of its last commander-relevant line, or nothing
+  local f=$1 line i
+  local -a lines=()
+  [ -e "$f" ] || return 0
+  while IFS= read -r line || [ -n "$line" ]; do
+    case "$line" in *[![:space:]]*) lines+=("$line") ;; esac
+  done < "$f"
+  i=${#lines[@]}
+  while [ "$i" -gt 0 ]; do
+    if status_is_commander_relevant "${lines[$((i - 1))]}"; then
+      printf 'cr:%s' "$i"
+      return 0
+    fi
+    i=$((i - 1))
+  done
+  return 0
+}
+
 signal_wake_sig() {  # <signal-file>
-  local f=$1 base task
+  local f=$1 base task cr
   base=${f##*/}
   case "$base" in
     *.turn-ended)
       task=${base%.turn-ended}
-      if status_is_commander_relevant "$(last_status_line "$STATE/$task.status")"; then
-        stat_sig "$STATE/$task.status"
-      else
-        stat_sig "$f"
-      fi
+      cr=$(status_commander_sig "$STATE/$task.status")
+      if [ -n "$cr" ]; then printf '%s' "$cr"; else stat_sig "$f"; fi
       ;;
     *) stat_sig "$f" ;;
   esac
@@ -1103,11 +1118,13 @@ mark_signal_absorbed() {  # <seen-file> <sig> <signal-file>
 }
 
 mark_signal_surfaced() {  # <seen-file> <sig> <signal-file>
+  local cr
   printf '%s' "${2#*|}" > "$1"
   case "${3##*/}" in
     *.status)
       if status_is_commander_relevant "$(last_status_line "$3")"; then
-        printf '%s' "${2#*|}" > "$STATE/.seen-$(basename "${3%.status}.turn-ended" | tr '.' '_')"
+        cr=$(status_commander_sig "$3")
+        printf '%s' "$cr" > "$STATE/.seen-$(basename "${3%.status}.turn-ended" | tr '.' '_')"
       fi
       ;;
   esac
