@@ -3383,6 +3383,16 @@ fm_backend_herdr_clear_transition() {  # <state_dir> <window>
   rm -f "$marker" 2>/dev/null || true
 }
 
+# fm_backend_herdr_reader_reason <stderr-file>: pass the event reader's first
+# non-blank line to this call's stderr, one control-free line capped at 200
+# bytes, so the sentry records the reader's own reason on an unusable path.
+fm_backend_herdr_reader_reason() {  # <stderr-file>
+  local line
+  line=$(grep -m1 '[^[:space:]]' "$1" 2>/dev/null | tr -d '[:cntrl:]' | cut -c1-200)
+  [ -n "$line" ] && printf '%s\n' "$line" >&2
+  return 0
+}
+
 # fm_backend_herdr_wait_transition: the bounded event wait. Blocks up to
 # <timeout_secs> for one of <pane_window...> ("<session>:<pane_id>") to reach a
 # fresh `blocked` edge, then prints the normalized record and returns 0.
@@ -3431,7 +3441,7 @@ fm_backend_herdr_wait_transition() {  # <session> <timeout_secs> <state_dir> <pa
     rm -rf "$fifo_dir" 2>/dev/null || true
     return 2
   fi
-  "${reader[@]}" "$sock" "$timeout" "${pane_ids[@]}" > "$fifo" 2>/dev/null &
+  "${reader[@]}" "$sock" "$timeout" "${pane_ids[@]}" > "$fifo" 2>"$fifo_dir/reader.err" &
   reader_pid=$!
   if ! exec 9< "$fifo"; then
     kill "$reader_pid" 2>/dev/null || true
@@ -3497,6 +3507,9 @@ fm_backend_herdr_wait_transition() {  # <session> <timeout_secs> <state_dir> <pa
   # runtime-disable threshold).
   wait "$reader_pid" 2>/dev/null || reader_rc=$?
   exec 9<&-
+  if [ "$rc" -eq 2 ] || { [ "$rc" -eq 1 ] && [ "$reader_rc" -ne 0 ]; }; then
+    fm_backend_herdr_reader_reason "$fifo_dir/reader.err"
+  fi
   rm -rf "$fifo_dir" 2>/dev/null || true
   [ "$rc" -eq 0 ] && return 0
   [ "$rc" -eq 2 ] && return 2

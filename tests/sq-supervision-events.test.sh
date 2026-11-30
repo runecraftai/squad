@@ -739,4 +739,96 @@ case "$guard_out" in
 esac
 pass "guard: a dead sentry with a fresh record prints the sentry-down report and no degraded line"
 
+# --- case 13: the event reader's own stderr reaches the record and the guard -
+
+reset_state
+record_live_sentry || fail "could not record a live sentry for the herdr reader-reason case"
+fm_write_meta "$STATE_DIR/tk22.meta" "window=default:wG:pQ" "backend=herdr" "kind=strike"
+HERDR_READER_STUB="$TMP/herdr-reader-stub"
+cat > "$HERDR_READER_STUB" <<'EOF'
+#!/usr/bin/env bash
+printf 'herdr event socket refused reader-probe-7f3\n' >&2
+exit 2
+EOF
+chmod +x "$HERDR_READER_STUB"
+export SQUAD_BACKEND_HERDR_EVENT_READER="$HERDR_READER_STUB"
+# shellcheck disable=SC2329 # Runtime overrides called by the isolated sentry.
+fm_backend_events_capable() { return 0; }
+# shellcheck disable=SC2329 # Runtime overrides called by the isolated sentry.
+fm_backend_herdr_socket_path() { printf '%s\n' "$TMP/herdr.sock"; }
+# shellcheck disable=SC2329 # Runtime overrides called by the isolated sentry.
+fm_backend_wait_transition() { shift; fm_backend_herdr_wait_transition "$@"; }
+EVENT_CAP_FAIL_MAX=3
+EVENT_CAP_RETRY_BASE_SECS=60
+EVENT_CAP_RETRY_MAX_SECS=60
+: > "$TMP/reader.err"
+fm_backend_herdr_wait_transition herdr 1 "$STATE_DIR" default:pQ 2> "$TMP/reader.err" || true
+case "$(cat "$TMP/reader.err")" in
+  *'reader-probe-7f3'*) : ;;
+  *) fail "an unusable herdr reader must emit its own reason on the caller's stderr: '$(cat "$TMP/reader.err")'" ;;
+esac
+: > "$TMP/ev.err"
+run_events "$TMP/ev.err" 3
+guard_out=$(run_guard)
+case "$guard_out" in
+  *'reader-probe-7f3'*) : ;;
+  *) fail "the guard line must carry the herdr reader's own reason: '$guard_out'" ;;
+esac
+unset SQUAD_BACKEND_HERDR_EVENT_READER
+unset -f fm_backend_herdr_socket_path
+pass "herdr reader: the reader's own stderr reaches the caller and the recorded degradation reason"
+
+# --- case 14: the TUIOS reader's own stderr reaches the record and the guard -
+
+reset_state
+record_live_sentry || fail "could not record a live sentry for the tuios reader-reason case"
+fm_write_meta "$STATE_DIR/tk23.meta" "window=owned:w1" "backend=tuios" "kind=strike"
+TUIOS_ROOT_FIXTURE="$TMP/tuios-root"
+mkdir -p "$TUIOS_ROOT_FIXTURE/bin/backends" "$TMP/tuios-shim"
+cat > "$TMP/tuios-shim/python3" <<'EOF'
+#!/usr/bin/env bash
+printf 'tuios daemon refused reader-probe-9c1\n' >&2
+exit 2
+EOF
+chmod +x "$TMP/tuios-shim/python3"
+PATH_BEFORE_TUIOS_SHIM=$PATH
+export PATH="$TMP/tuios-shim:$PATH"
+export SQUAD_BACKEND_TUIOS_ROOT="$TUIOS_ROOT_FIXTURE"
+# shellcheck disable=SC2329 # Runtime overrides called by the isolated sentry.
+fm_backend_events_capable() { return 0; }
+# shellcheck disable=SC2329 # Runtime overrides called by the isolated sentry.
+fm_backend_wait_transition() { shift; fm_backend_tuios_wait_transition "$@"; }
+EVENT_CAP_FAIL_MAX=3
+EVENT_CAP_RETRY_BASE_SECS=60
+EVENT_CAP_RETRY_MAX_SECS=60
+: > "$TMP/ev.err"
+run_events "$TMP/ev.err" 3
+case "$(cat "$TMP/ev.err")" in
+  *'reader-probe-9c1'*) : ;;
+  *) fail "the sentry must surface the TUIOS reader's own reason: '$(cat "$TMP/ev.err")'" ;;
+esac
+guard_out=$(run_guard)
+case "$guard_out" in
+  *'reader-probe-9c1'*) : ;;
+  *) fail "the guard line must carry the TUIOS reader's own reason: '$guard_out'" ;;
+esac
+unset SQUAD_BACKEND_TUIOS_ROOT
+PATH=$PATH_BEFORE_TUIOS_SHIM
+export PATH
+pass "tuios reader: the reader's own stderr reaches the sentry and the guard line"
+
+# --- case 15: the degraded line is gated on a live sentry, not on work -------
+
+reset_state
+record_live_sentry || fail "could not record a live sentry for the idle degraded case"
+fm_event_path_record_write "$STATE_DIR" herdr 3 "daemon socket refused" "$(date +%s)"
+case "$(run_guard)" in
+  *'supervision DEGRADED'*'3 consecutive reader failures'*) : ;;
+  *) fail "an idle unit with a live sentry owning a current degradation must still print the degraded line" ;;
+esac
+rm -rf "$STATE_DIR/.sentry.lock"
+guard_out=$(run_guard)
+[ -z "$guard_out" ] || fail "an idle unit with no live sentry must print nothing for a degraded record: '$guard_out'"
+pass "guard: an idle unit prints the degraded line only while a live sentry owns the current record"
+
 echo "# sq-supervision-events.test.sh: all assertions passed"

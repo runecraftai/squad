@@ -1239,6 +1239,16 @@ fm_backend_tuios_events_capable() {
   ' >/dev/null 2>&1
 }
 
+# fm_backend_tuios_reader_reason <stderr-file>: pass the event reader's first
+# non-blank line to this call's stderr, one control-free line capped at 200
+# bytes, so the sentry records the reader's own reason on an unusable path.
+fm_backend_tuios_reader_reason() {  # <stderr-file>
+  local line
+  line=$(grep -m1 '[^[:space:]]' "$1" 2>/dev/null | tr -d '[:cntrl:]' | cut -c1-200)
+  [ -n "$line" ] && printf '%s\n' "$line" >&2
+  return 0
+}
+
 # fm_backend_tuios_wait_transition: subscribe before reconciling, then treat each
 # event only as a prompt to re-read the exact task window. The per-prompt marker
 # makes reconnect/replay duplicates harmless; gaps and reader failures return 2
@@ -1256,7 +1266,7 @@ fm_backend_tuios_wait_transition() {  # <session> <timeout> <state_dir> <window.
   fifo_dir=$(mktemp -d "${TMPDIR:-/tmp}/sq-tuios-eventwait.XXXXXX") || return 2
   fifo="$fifo_dir/events"
   if ! mkfifo "$fifo" 2>/dev/null; then rm -rf "$fifo_dir"; return 2; fi
-  "${reader[@]}" > "$fifo" 2>/dev/null &
+  "${reader[@]}" > "$fifo" 2>"$fifo_dir/reader.err" &
   reader_pid=$!
   if ! exec 9< "$fifo"; then kill "$reader_pid" 2>/dev/null || true; wait "$reader_pid" 2>/dev/null || true; rm -rf "$fifo_dir"; return 2; fi
   if ! IFS= read -r -u 9 line || [ "$line" != "@subscribed" ]; then
@@ -1283,6 +1293,9 @@ fm_backend_tuios_wait_transition() {  # <session> <timeout> <state_dir> <window.
   fi
   wait "$reader_pid" 2>/dev/null || reader_rc=$?
   exec 9<&-
+  if [ "$rc" -eq 2 ] || { [ "$rc" -eq 1 ] && [ "$reader_rc" -ne 0 ]; }; then
+    fm_backend_tuios_reader_reason "$fifo_dir/reader.err"
+  fi
   rm -rf "$fifo_dir" 2>/dev/null || true
   [ "$rc" -eq 0 ] && return 0
   [ "$rc" -eq 2 ] && return 2
