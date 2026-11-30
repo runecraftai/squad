@@ -252,11 +252,19 @@ fm_backend_detect_cmux_app_is_ancestor() {
 # callers comparing an explicit per-task `--backend` against the configured
 # backend (sq-spawn.sh's divergence guard and refusal latch) read it here.
 fm_backend_configured() {
-  local line v
   if [ -n "${SQUAD_BACKEND:-}" ]; then
     printf '%s' "$SQUAD_BACKEND"
     return 0
   fi
+  fm_backend_base_configured
+}
+
+# fm_backend_base_configured: the base's own config/backend selection, ignoring
+# the SQUAD_BACKEND override. The refusal latch and the divergence baseline read
+# only this, so an environment override can never make a refused configured
+# backend look unconfigured.
+fm_backend_base_configured() {
+  local line v
   if [ -f "$SQUAD_BACKEND_CONFIG_DIR/backend" ]; then
     while IFS= read -r line || [ -n "$line" ]; do
       v=$(printf '%s' "$line" | tr -d '[:space:]')

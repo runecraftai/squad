@@ -113,6 +113,10 @@ case "${1:-}" in
     printf '%s\n' "${2:-}" > "${SQUAD_FAKE_TUIOS_WORKSPACENAMEFILE:?}"
     ;;
   list-windows)
+    if [ "${SQUAD_FAKE_TUIOS_FAIL_AFTER_AGENT:-0}" = 1 ] \
+       && [ "$(tail -n 2 "${SQUAD_FAKE_TUIOS_LOG:?}" | head -n 1 | cut -d' ' -f1)" = list-agents ]; then
+      exit 1
+    fi
     rows=()
     for ws in $(held_list); do
       rows+=("$(jq -cn --arg id "w-held-$ws" --arg name "sq-delivered-$ws" --argjson ws "$ws" '{window_id:$id,custom_name:$name,workspace:$ws}')")
@@ -143,8 +147,13 @@ case "${1:-}" in
       "$(cat "${SQUAD_FAKE_TUIOS_CWDFILE:?}" 2>/dev/null || printf '%s' "${SQUAD_FAKE_TUIOS_PROJECT:?}")"
     ;;
   list-agents)
-    printf '{"agents":[{"window_id":"%s","state":"working","foreground":"codex","harness_id":"codex","confidence":"certain"}],"success":true}\n' \
-      "${SQUAD_FAKE_TUIOS_ID:?}"
+    if [ "${SQUAD_FAKE_TUIOS_AGENT_DONE:-0}" = 1 ]; then
+      printf '{"agents":[{"window_id":"%s","state":"done","foreground":"","harness_id":"codex","confidence":"certain"}],"success":true}\n' \
+        "${SQUAD_FAKE_TUIOS_ID:?}"
+    else
+      printf '{"agents":[{"window_id":"%s","state":"working","foreground":"codex","harness_id":"codex","confidence":"certain"}],"success":true}\n' \
+        "${SQUAD_FAKE_TUIOS_ID:?}"
+    fi
     ;;
   send-text)
     payload=${*: -1}
@@ -166,6 +175,7 @@ SH
 #!/usr/bin/env bash
 printf '%s\n' "$*" >> "${SQUAD_FAKE_TMUX_LOG:?}"
 case "$*" in
+  list-windows*) [ -f "${SQUAD_FAKE_TMUX_WINDOWS:-/nonexistent}" ] && cat "$SQUAD_FAKE_TMUX_WINDOWS" ;;
   *"#{pane_current_path}"*) printf '%s\n' "${SQUAD_FAKE_PANE_PATH:?}" ;;
   *"#{session_name}:#{window_name}"*) printf 'Squad:sq-%s\n' "${SQUAD_FAKE_TASK:?}" ;;
   *"#{window_id}"*) printf '%s\n' '@1' ;;
@@ -208,10 +218,12 @@ $1
 EOF
 }
 
-run_spawn() {
+spawn_exec() {
   local id=$1 wait_secs=$2 free_after=$3
   shift 3
-  SQUAD_ROOT_OVERRIDE='' SQUAD_BASE="$HOME_DIR" \
+  exec env SQUAD_ROOT_OVERRIDE='' SQUAD_BASE="$HOME_DIR" \
+    SQUAD_BACKEND="${RUN_SQUAD_BACKEND:-}" \
+    SQUAD_FAKE_TMUX_WINDOWS="$CASE_DIR/tmux-windows" \
     SQUAD_STATE_OVERRIDE="$HOME_DIR/state" SQUAD_DATA_OVERRIDE="$HOME_DIR/data" \
     SQUAD_PROJECTS_OVERRIDE="$HOME_DIR/projects" SQUAD_CONFIG_OVERRIDE="$HOME_DIR/config" \
     XDG_RUNTIME_DIR="$CASE_DIR/runtime" TMPDIR="$CASE_DIR/tmp" SQUAD_SPAWN_NO_GUARD=1 SQUAD_TUIOS_SESSION=owned \
@@ -230,7 +242,11 @@ run_spawn() {
     SQUAD_FAKE_TMUX_LOG="$CASE_DIR/tmux.log" SQUAD_FAKE_PANE_PATH="$WT_DIR" \
     SQUAD_FAKE_TASK="$id" TMUX='' \
     PATH="$FAKEBIN_DIR:$PATH" \
-    "$SPAWN" "$id" "$PROJ_DIR" --harness codex --mode drill --yolo off "$@" 2>&1
+    "$SPAWN" "$id" "$PROJ_DIR" --harness codex --mode drill --yolo off "$@"
+}
+
+run_spawn() {
+  ( spawn_exec "$@" ) 2>&1
 }
 
 tmux_invocations() {
@@ -434,6 +450,133 @@ test_task_owned_endpoint_failure_is_not_recorded_as_a_refusal() {
   pass 'a task-owned endpoint failure stops the dispatch without recording a backend refusal'
 }
 
+# Clause (b), override: SQUAD_BACKEND is an override, never a way to clear the
+# latch. With the configured tuios refusal standing, the one-flag env bypass is
+# refused, tmux is never invoked, and the record survives.
+test_env_override_is_refused_while_the_configured_refusal_stands() {
+  local rec id out status
+  id=backend-env-override-refused
+  rec=$(make_case env-override-refused "$id" '1 2 3')
+  read_case "$rec"
+
+  out=$(run_spawn "$id" 1 0)
+  status=$?
+  [ "$status" -ne 0 ] || fail 'the first dispatch on the refused configured backend must fail'
+  assert_present "$HOME_DIR/state/.backend-refusal" 'the first dispatch must record the refusal'
+
+  out=$(RUN_SQUAD_BACKEND=tmux run_spawn "$id" 1 0)
+  status=$?
+  [ "$status" -ne 0 ] || fail "SQUAD_BACKEND=tmux must not clear the standing refusal: $out"
+  assert_contains "$out" 'refusing to spawn on backend=tmux' 'the env override must be refused while the record stands'
+  assert_present "$HOME_DIR/state/.backend-refusal" 'an env override must leave the refusal record in place'
+  [ "$(tmux_invocations)" = 0 ] || fail 'an env override must never invoke the substituting backend'
+  assert_absent "$HOME_DIR/state/$id.meta" 'no task record may be published through an env override'
+  pass 'SQUAD_BACKEND cannot clear a standing configured refusal'
+}
+
+# Clause (b), override without a refusal: with nothing recorded, the same env
+# override spawns, announces both backends and records the divergence on the task.
+test_env_override_without_a_refusal_is_announced_and_recorded() {
+  local rec id out status
+  id=backend-env-override-recorded
+  rec=$(make_case env-override-recorded "$id" '')
+  read_case "$rec"
+
+  out=$(RUN_SQUAD_BACKEND=tmux run_spawn "$id" 1 0)
+  status=$?
+  expect_code 0 "$status" "an env override without a refusal must still spawn: $out"
+  assert_contains "$out" 'NOTICE: backend=tmux diverges from the configured backend=tuios' \
+    'an env override must announce both backends'
+  assert_grep 'backend_diverged_from=tuios' "$HOME_DIR/state/$id.meta" \
+    'an env override must record the divergence on the task'
+  assert_absent "$HOME_DIR/state/.backend-refusal" 'a successful env override records no refusal'
+  pass 'an SQUAD_BACKEND divergence without a refusal is announced and recorded with the task'
+}
+
+# Clause (b), task-owned: a duplicate task label on the substituting backend is the
+# task's own collision, not tmux refusing. It stops the dispatch, writes no record
+# and prints no backend next action.
+test_task_owned_duplicate_label_on_tmux_is_not_recorded() {
+  local rec id out status
+  id=backend-task-owned-tmux-label
+  rec=$(make_case task-owned-tmux-label "$id" '')
+  read_case "$rec"
+  printf 'tmux\n' > "$HOME_DIR/config/backend"
+  printf 'sq-%s\n' "$id" > "$CASE_DIR/tmux-windows"
+
+  out=$(run_spawn "$id" 1 0)
+  status=$?
+  [ "$status" -ne 0 ] || fail 'a duplicate task label must stop the dispatch'
+  assert_contains "$out" 'already exists' 'the dispatch must report the task-owned label collision'
+  assert_absent "$HOME_DIR/state/.backend-refusal" 'a duplicate task label must not record a backend refusal'
+  assert_not_contains "$out" 'next action:' 'a duplicate task label must not print a backend next action'
+  assert_absent "$HOME_DIR/state/$id.meta" 'a stopped dispatch must publish no task record'
+  pass 'a duplicate task label on tmux stops the dispatch without recording a backend refusal'
+}
+
+# Clause (b), interrupt: an operator Ctrl-C while a dispatch is parked in the
+# configured backend's queue is not that backend refusing. It must leave no
+# record, no capture file, and no task record.
+test_interrupted_queue_wait_records_no_refusal() {
+  local rec id pid status leftovers
+  id=backend-interrupted-queue
+  rec=$(make_case interrupted-queue "$id" '1 2 3')
+  read_case "$rec"
+
+  set -m
+  spawn_exec "$id" 60 0 > "$CASE_DIR/queued.out" 2>&1 &
+  pid=$!
+  set +m
+  for _ in $(seq 1 100); do
+    grep -q 'waiting up to 60s in the TUIOS queue' "$CASE_DIR/queued.out" 2>/dev/null && break
+    sleep 0.1
+  done
+  grep -q 'waiting up to 60s in the TUIOS queue' "$CASE_DIR/queued.out" 2>/dev/null \
+    || fail 'the dispatch must reach the TUIOS queue before it is interrupted'
+  kill -INT -- "-$pid"
+  status=0
+  wait "$pid" || status=$?
+  [ "$status" -ne 0 ] || fail 'an interrupted dispatch must not succeed'
+  assert_absent "$HOME_DIR/state/.backend-refusal" 'an operator interrupt must not record a backend refusal'
+  assert_absent "$HOME_DIR/state/$id.meta" 'an interrupted dispatch must publish no task record'
+  leftovers=("$CASE_DIR"/tmp/sq-spawn-backend.*)
+  [ ! -e "${leftovers[0]}" ] || fail 'an interrupted dispatch must not leave a capture file behind'
+  pass 'an interrupted queue wait records no backend refusal and leaves no capture file'
+}
+
+# Clause (b), daemon-level: a TUIOS relaunch whose daemon cannot tell which
+# workspace its own window holds is a read of the backend's state, so it is the
+# backend's refusal and is recorded. The daemon itself reports the window finished
+# and agentless, so the reuse succeeds and only the provenance read fails.
+test_relaunch_provenance_read_failure_is_recorded_as_a_backend_refusal() {
+  local rec id out status
+  id=backend-provenance-refusal
+  rec=$(make_case provenance-refusal "$id" '')
+  read_case "$rec"
+  printf '3\n' > "$CASE_DIR/workspace"
+  printf 'sq-%s\n' "$id" > "$CASE_DIR/workspace-name"
+  : > "$CASE_DIR/window"
+  cat > "$HOME_DIR/state/$id.meta" <<EOF
+backend=tuios
+harness=codex
+worktree=$WT_DIR
+window=owned:$WINDOW_ID
+tuios_session=owned
+tuios_window_id=$WINDOW_ID
+tuios_workspace_id=3
+EOF
+
+  out=$(SQUAD_FAKE_TUIOS_AGENT_DONE=1 SQUAD_FAKE_TUIOS_FAIL_AFTER_AGENT=1 run_spawn "$id" 1 0)
+  status=$?
+  [ "$status" -ne 0 ] || fail "an unreadable TUIOS workspace provenance must stop the relaunch: $out"
+  assert_contains "$out" 'TUIOS task workspace provenance could not be read' \
+    'the relaunch must reach the provenance read that fails'
+  assert_grep 'backend=tuios' "$HOME_DIR/state/.backend-refusal" \
+    'a daemon-level provenance read failure must record a backend refusal naming tuios'
+  [ "$(tmux_invocations)" = 0 ] || fail 'a backend refusal on relaunch must never touch another backend'
+  pass 'a TUIOS provenance read failure on relaunch is recorded as a backend refusal'
+}
+
 test_refused_configured_backend_is_recorded
 test_divergent_backend_is_refused_while_the_refusal_stands
 test_divergence_without_a_refusal_is_recorded_not_silent
@@ -442,5 +585,10 @@ test_refusal_record_clears_when_the_configured_backend_serves_again
 test_preflight_refusal_is_recorded_and_leaves_no_capture
 test_refusal_is_recorded_even_when_no_capture_file_can_be_created
 test_task_owned_endpoint_failure_is_not_recorded_as_a_refusal
+test_env_override_is_refused_while_the_configured_refusal_stands
+test_env_override_without_a_refusal_is_announced_and_recorded
+test_task_owned_duplicate_label_on_tmux_is_not_recorded
+test_interrupted_queue_wait_records_no_refusal
+test_relaunch_provenance_read_failure_is_recorded_as_a_backend_refusal
 
 echo "# all sq-spawn-backend-refusal tests passed"

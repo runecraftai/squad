@@ -53,9 +53,10 @@
 #   backend while that record stands, so neither an automatic retry nor a
 #   hand-passed --backend can quietly take the refused backend's place. The
 #   record clears only when a spawn on the recorded backend succeeds or when
-#   config/backend/SQUAD_BACKEND stops selecting it - changing the configured
-#   backend is the deliberate, auditable way to move a base, and there is no
-#   separate override knob. A per-task --backend that diverges from the
+#   config/backend stops selecting it - changing the configured backend is the
+#   deliberate, auditable way to move a base. SQUAD_BACKEND and --backend are
+#   overrides that never clear it: while the record stands they are refused too.
+#   A per-task --backend that diverges from the
 #   configured backend stays legal under current authority for that exact task,
 #   and it is never silent: it prints a notice naming both backends and records
 #   backend_diverged_from=<configured> in the task's meta, so the unit's own
@@ -747,13 +748,23 @@ spawn_backend_refusal_capture_end() {
   SPAWN_BACKEND_CAPTURE_LOG=
 }
 
-spawn_backend_refusal_task_owned() {
-  SPAWN_BACKEND_CAPTURE_ARMED=0
+spawn_backend_refusal_class() {  # backend|task: the single owner of a failure's class
+  case "$1" in
+    backend) SPAWN_BACKEND_CAPTURE_ARMED=$SPAWN_BACKEND_CAPTURE_ACTIVE ;;
+    task) SPAWN_BACKEND_CAPTURE_ARMED=0 ;;
+    *) echo "internal error: unknown backend refusal class '$1'" >&2; return 1 ;;
+  esac
 }
 
-spawn_backend_refusal_backend_owned() {
-  SPAWN_BACKEND_CAPTURE_ARMED=$SPAWN_BACKEND_CAPTURE_ACTIVE
+# An operator interrupt is the task's own dispatch being stopped, never the
+# backend refusing it. The adapter's child dies from the same signal, so the
+# caller would otherwise see an ordinary failure and record it.
+spawn_backend_refusal_interrupt() {
+  spawn_backend_refusal_class task
+  spawn_backend_refusal_capture_end
+  exit 130
 }
+trap spawn_backend_refusal_interrupt INT TERM
 
 spawn_backend_preflight_exit() {
   spawn_backend_refusal_settle 1 || true
@@ -772,20 +783,24 @@ spawn_backend_refusal_settle() {  # <exit-status>
   SPAWN_BACKEND_CAPTURE_LOG=
   if [ "$status" -eq 0 ]; then
     [ -z "$log" ] || rm -f "$log"
-    # The configured backend is serving again, so the refusal is over. Anything
-    # that never reached a resolved backend (a remote XO route, an early usage
-    # exit) says nothing about the record and leaves it alone.
-    if [ -n "${BACKEND:-}" ] && [ "${BACKEND_CONFIGURED:-}" = "$BACKEND" ]; then
+    # A spawn on the recorded backend is serving again, so the refusal is over.
+    # Anything that never reached a resolved backend (a remote XO route, an early
+    # usage exit) says nothing about the record and leaves it alone.
+    if [ -n "${BACKEND:-}" ] && [ "$BACKEND" = "$(fm_backend_refusal_field backend)" ]; then
       fm_backend_refusal_clear
     fi
     return 0
   fi
+  # An interrupt (a signal's 128+ status) is the operator stopping the dispatch,
+  # never the backend refusing it.
+  [ "$status" -lt 128 ] || armed=0
   # Only a failure INSIDE a capture window is a backend refusal: everything
-  # between the windows belongs to the task's own setup. A divergent spawn's
-  # failure says nothing about the configured backend either.
+  # between the windows belongs to the task's own setup. A spawn that is not the
+  # base's effective configured backend (a per-task override) says nothing about
+  # the configured backend either.
   if [ "$armed" != 1 ] \
      || [ -z "${BACKEND:-}" ] \
-     || [ "${BACKEND_CONFIGURED:-}" != "$BACKEND" ]; then
+     || [ "$BACKEND" != "$(fm_backend_configured)" ]; then
     [ -z "$log" ] || rm -f "$log"
     return 0
   fi
@@ -819,10 +834,11 @@ spawn_backend_refusal_settle() {  # <exit-status>
 # take its place. A record naming a backend the base no longer configures is
 # stale and clears here.
 spawn_backend_refusal_guard() {
-  local recorded reason next
+  local recorded reason next configured
   recorded=$(fm_backend_refusal_field backend)
   [ -n "$recorded" ] || return 0
-  if [ "${BACKEND_CONFIGURED:-}" != "$recorded" ]; then
+  configured=$(fm_backend_base_configured)
+  if [ -n "$configured" ] && [ "$configured" != "$recorded" ]; then
     fm_backend_refusal_clear
     return 0
   fi
@@ -851,7 +867,7 @@ fi
 # A per-task override is measured against what this base explicitly configured,
 # never against the runtime-resolved default: an absent configuration has
 # nothing to diverge from.
-BACKEND_CONFIGURED=$(fm_backend_configured)
+BACKEND_CONFIGURED=$(fm_backend_base_configured)
 BACKEND_DIVERGED_FROM=
 if [ -n "$BACKEND_CONFIGURED" ] && [ "$BACKEND" != "$BACKEND_CONFIGURED" ]; then
   BACKEND_DIVERGED_FROM=$BACKEND_CONFIGURED
@@ -2263,7 +2279,11 @@ case "$BACKEND" in
     # fob cd's into the worktree. WT_TARGET carries that stable id for the
     # rename-critical worktree-detection steps below; the persisted window= handle
     # stays $T (the name form), which is safe now that rename is disabled.
-    WID=$(fm_backend_tmux_create_task "$SES" "$W" "$PROJ_ABS") || exit 1
+    WID=$(fm_backend_tmux_create_task "$SES" "$W" "$PROJ_ABS") || {
+      rc=$?
+      [ "$rc" -ne 3 ] || spawn_backend_refusal_class task
+      exit 1
+    }
     WT_TARGET="$WID"
     ;;
   herdr)
@@ -2299,19 +2319,19 @@ case "$BACKEND" in
       if [ -e "$HERDR_PRESENTATION_JOURNAL" ] || [ -L "$HERDR_PRESENTATION_JOURNAL" ]; then
         fm_backend_herdr_server_ensure "$HERDR_SES" || {
           echo "error: herdr presentation recovery could not ensure its exact named session" >&2
-          spawn_backend_refusal_task_owned
+          spawn_backend_refusal_class backend
           exit 1
         }
         spawn_herdr_presentation_order_lock_acquire "$HERDR_SES" || {
           echo "error: herdr presentation recovery could not acquire its session lock; refusing a concurrent resume" >&2
-          spawn_backend_refusal_task_owned
+          spawn_backend_refusal_class task
           exit 1
         }
         if [ -e "$STATE/$ID.meta" ] || [ -L "$STATE/$ID.meta" ]; then
-          herdr_projection_existing_meta_allows_flat "$STATE/$ID.meta" || { spawn_backend_refusal_task_owned; exit 1; }
+          herdr_projection_existing_meta_allows_flat "$STATE/$ID.meta" || { spawn_backend_refusal_class task; exit 1; }
         fi
         fm_backend_herdr_projection_recovery_allows_flat \
-          "$HERDR_SES" "$HERDR_PRESENTATION_JOURNAL" "$ID" || { spawn_backend_refusal_task_owned; exit 1; }
+          "$HERDR_SES" "$HERDR_PRESENTATION_JOURNAL" "$ID" || { spawn_backend_refusal_class task; exit 1; }
         if [ "${HERDR_RECOVERY_BACKEND:-}" = herdr ]; then
           set +e
           SQUAD_BASE="$HERDR_LABEL_HOME" fm_backend_herdr_projection_reclaim_task \
@@ -2335,7 +2355,7 @@ case "$BACKEND" in
             2)
               spawn_herdr_presentation_order_lock_release
               ;;
-            *) spawn_backend_refusal_task_owned; exit 1 ;;
+            *) spawn_backend_refusal_class task; exit 1 ;;
           esac
         else
           spawn_herdr_presentation_order_lock_release
@@ -2362,13 +2382,13 @@ case "$BACKEND" in
             0) HERDR_PARENT_WORKSPACE_ID=$SQUAD_BACKEND_HERDR_LAUNCHER_WORKSPACE_ID ;;
             2) HERDR_PARENT_WORKSPACE_ID=$(fm_backend_herdr_projection_parent_workspace_exact \
                  "$HERDR_SES" "$HERDR_PARENT_LABEL" 2>/dev/null || true) ;;
-            *) spawn_herdr_presentation_order_lock_release; spawn_backend_refusal_task_owned; exit 1 ;;
+            *) spawn_herdr_presentation_order_lock_release; spawn_backend_refusal_class task; exit 1 ;;
           esac
           if [ -z "$HERDR_PARENT_WORKSPACE_ID" ]; then
             echo "warning: herdr presentation parent is absent or ambiguous; using the ordinary flat layout without projection" >&2
             spawn_herdr_presentation_order_lock_release
           else
-            HERDR_PROJECTION_ID=$(fm_backend_herdr_projection_journal_create "$STATE" "$ID") || { spawn_backend_refusal_task_owned; exit 1; }
+            HERDR_PROJECTION_ID=$(fm_backend_herdr_projection_journal_create "$STATE" "$ID") || { spawn_backend_refusal_class task; exit 1; }
             HERDR_PROJECTION_LABEL=$(fm_backend_herdr_projection_workspace_label "$ID" "$HERDR_PROJECTION_ID")
             if ! SQUAD_BASE="$HERDR_LABEL_HOME" fm_backend_herdr_projection_create_task \
               "$PROJ_ABS" "$HERDR_PROJECTION_LABEL" "$W"; then
@@ -2378,7 +2398,7 @@ case "$BACKEND" in
                 HERDR_PROJECTION_ABORT_TASK_PANE=$SQUAD_BACKEND_HERDR_PROJECTION_PANE_ID
                 HERDR_PROJECTION_ABORT_SEEDED_PANE=$SQUAD_BACKEND_HERDR_PROJECTION_SEEDED_PANE_ID
               fi
-              spawn_backend_refusal_task_owned
+              spawn_backend_refusal_class task
               exit 1
             fi
             HERDR_PROJECTED=1
@@ -2425,7 +2445,11 @@ case "$BACKEND" in
       HERDR_SEEDED_DEFAULT_TAB_ID=${HERDR_CONTAINER_RAW#*$'\t'}
       HERDR_SES=${CONTAINER%%:*}
       HERDR_WORKSPACE_ID=${CONTAINER#*:}
-      HERDR_TASK_IDS=$(SQUAD_BASE="$HERDR_LABEL_HOME" fm_backend_herdr_create_task "$CONTAINER" "$W" "$PROJ_ABS" "$HERDR_SEEDED_DEFAULT_TAB_ID") || exit 1
+      HERDR_TASK_IDS=$(SQUAD_BASE="$HERDR_LABEL_HOME" fm_backend_herdr_create_task "$CONTAINER" "$W" "$PROJ_ABS" "$HERDR_SEEDED_DEFAULT_TAB_ID") || {
+        rc=$?
+        [ "$rc" -ne 3 ] || spawn_backend_refusal_class task
+        exit 1
+      }
       read -r HERDR_TAB_ID HERDR_PANE_ID <<EOF
 $HERDR_TASK_IDS
 EOF
@@ -2438,7 +2462,11 @@ EOF
     ;;
   zellij)
     ZELLIJ_SES=$(fm_backend_zellij_container_ensure) || exit 1
-    ZELLIJ_TASK_IDS=$(fm_backend_zellij_create_task "$ZELLIJ_SES" "$W" "$PROJ_ABS") || exit 1
+    ZELLIJ_TASK_IDS=$(fm_backend_zellij_create_task "$ZELLIJ_SES" "$W" "$PROJ_ABS") || {
+      rc=$?
+      [ "$rc" -ne 3 ] || spawn_backend_refusal_class task
+      exit 1
+    }
     read -r ZELLIJ_TAB_ID ZELLIJ_PANE_ID <<EOF
 $ZELLIJ_TASK_IDS
 EOF
@@ -2468,13 +2496,13 @@ EOF
       RELAUNCH_WINDOW_REUSED=1
       TUIOS_WORKSPACE_ID=$(fm_backend_tuios_workspace_for_window "$TUIOS_SES" "$TUIOS_WINDOW_ID") || {
         echo 'error: TUIOS task workspace provenance could not be read' >&2
-        spawn_backend_refusal_task_owned
+        spawn_backend_refusal_class backend
         exit 1
       }
     else
       TUIOS_TASK_IDS=$(fm_backend_tuios_create_task "$TUIOS_SES" "$W" "$PROJ_ABS") || {
         rc=$?
-        [ "$rc" -ne 3 ] || spawn_backend_refusal_task_owned
+        [ "$rc" -ne 3 ] || spawn_backend_refusal_class task
         exit 1
       }
       TUIOS_ABORT_CLEANUP=1
@@ -2518,7 +2546,7 @@ EOF
     T="$CMUX_WORKSPACE_ID:$CMUX_SURFACE_ID"
     ;;
   orca)
-    spawn_backend_refusal_task_owned
+    spawn_backend_refusal_class task
     set +e
     ORCA_WT_RAW=$(fm_backend_orca_worktree_create "$PROJ_ABS" "$W")
     ORCA_WT_STATUS=$?
@@ -2544,7 +2572,7 @@ EOF
       fm_backend_orca_close "$ORCA_TERMINAL" || exit 1
       ORCA_TERMINAL=
     fi
-    spawn_backend_refusal_backend_owned
+    spawn_backend_refusal_class backend
     ORCA_TERMINAL=$(fm_backend_orca_terminal_create "$ORCA_HOST_WORKSPACE_ID" "$W") || exit 1
     ORCA_MISSION_TAB=$ORCA_TERMINAL
     T="$ORCA_TERMINAL"
