@@ -268,9 +268,29 @@ The sentry maps the pane back to the task and skips XO endpoints and declared `p
 
 The push path only shortens latency.
 Polling runs every cycle and remains the permanent fallback when protocol 16, the event schema, Python, connection, subscription, or repeated reader execution is unavailable.
+The fallback is never silent.
+Consecutive event-path failures publish the durable degradation record `state/.event-path-degraded`, which names the backend, the failure count, the reason, and when a live sentry last confirmed the record.
+A failure is a reader failure, or a failed capability probe on a path that has already passed one.
+`SQUAD_EVENT_CAP_FAIL_MAX` sets the threshold; [`configuration.md`](configuration.md) owns its default.
+`bin/sq-guard.sh` reports the record as a `WARNING: supervision DEGRADED` line on every guarded call while the sentry is healthy, including when the unit is idle, so an idle pane under a live sentry is never mistaken for an all-clear.
+When the sentry is down, the sentry-down banner owns the report and that line is suppressed.
+The sentry keeps polling and retries the event path on bounded exponential backoff, from `SQUAD_EVENT_CAP_RETRY_BASE_SECS` up to `SQUAD_EVENT_CAP_RETRY_MAX_SECS`.
+A re-probe that passes while degraded only re-arms the reader; if the reader then fails again, the backoff keeps widening rather than resetting.
+A verified recovery, a reader wait that returns a working result after a passed capability re-probe, says RECOVERED and clears the record.
+An unusable reader's first stderr line, capped at 200 bytes, becomes the recorded reason, so the record names the reader's own words rather than a generic label.
+A failed capability probe's reason is that probe's own first stderr line, such as the herdr status, api schema, or TUIOS catalog step that failed.
+Only a backend:session key whose capability probe has passed can be reported degraded; a key whose probe has never passed stays silent and poll-only, and is retried on the same backoff until it passes or the key changes.
+Confirmation is persisted per backend:session in `state/.event-path-confirmed`, a bounded set of the eight most recently confirmed keys with the oldest evicted first.
+A restarted sentry keeps that confirmation, so a confirmed key whose probe or reader later fails still degrades visibly.
+A key change does not discard the earlier key's confirmation: the new key must pass its own probe, and the earlier key keeps its confirmation for when its window returns.
+A degradation ends with CLOSED and clears the record when the path no longer applies: the push-capable window set disappears, or the push target moves away from the degraded key and that key has no push windows left.
+When the push target moves away while the degraded key still has push windows, the degradation is parked in `state/.event-path-parked`, a bounded set of keys, and the guard keeps reporting it DEGRADED.
+A parked key resumes, still degraded, if it becomes the push target again, and closes with CLOSED only once it has no push windows left.
+A new sentry carries an inherited degradation forward: it keeps the record, says DEGRADED, and re-probes at once, so a path that is still down stays visible and a recovery says RECOVERED.
+`bin/sq-supervision-lib.sh` owns the record and confirmation contract, and `bin/sq-sentry.sh` owns the retry.
 There is still one sentry process; the event reader is a bounded child of that sentry.
 
-`tests/sq-backend-herdr-eventwait-smoke.test.sh`, `tests/sq-transition-lib.test.sh`, and `tests/sq-supervision-events.test.sh` cover capability, subscribe-then-reconcile ordering, dedupe, exemptions, and polling fallback.
+`tests/sq-backend-herdr-eventwait-smoke.test.sh`, `tests/sq-transition-lib.test.sh`, and `tests/sq-supervision-events.test.sh` cover capability, subscribe-then-reconcile ordering, dedupe, exemptions, polling fallback, and the reported-degraded-then-recovered contract.
 
 ## Away-mode supervisor support
 

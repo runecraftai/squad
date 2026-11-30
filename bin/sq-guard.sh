@@ -20,10 +20,14 @@
 # the beacon mtime, which a healthy between-turns sentry advances every poll);
 # later guarded commands in the same episode print a one-line reminder instead.
 # Episode state lives only under state/.guard-sentry-stale-banner (volatile,
-# bounded). Independent alarms (queued wakes, worktree tangle) are never
-# suppressed by that dedup. Normal wake handling (sentry briefly down between a
-# wake and the next supervision resume) stays inside the grace window and stays
-# silent. Always exits 0: the guard warns, it never blocks.
+# bounded). Independent alarms (queued wakes, worktree tangle, a degraded event
+# path) are never suppressed by that dedup. A live sentry can still be running
+# on the poll loop alone with its push event path disabled; that degradation is
+# reported on this same surface from the record bin/sq-sentry.sh maintains, so a
+# degraded unit is never reported as an all-clear. Normal wake handling (sentry
+# briefly down between a wake and the next supervision resume) stays inside the
+# grace window and stays silent. Always exits 0: the guard warns, it never
+# blocks.
 set -u
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -159,11 +163,30 @@ beacon_desc=$SQUAD_SUP_BEACON_DESC
 fm_sentry_supervision_verdict "$STATE" "$WATCH" "$GRACE" "$SQUAD_BASE"
 sentry_healthy=$SQUAD_SENTRY_VERDICT_OK
 sentry_down_reason=$SQUAD_SENTRY_VERDICT_REASON
+# A live sentry can still be running DEGRADED: the push event path is down and
+# only the poll loop is left. That is not an all-clear, so say so on the same
+# warning surface, naming the backend, the failure count, and the reason
+# (record contract: bin/sq-supervision-lib.sh's event-path section). Reported
+# every call on purpose - one line, never deduped away, and never a substitute
+# for the sentry-down banner above. Suppressed while supervision is unhealthy:
+# the sentry-down banner owns that report, and the record may outlive its sentry.
+guard_event_path_degraded_line() {
+  local parked_desc
+  [ "$sentry_healthy" = true ] || return 0
+  if fm_event_path_degraded_desc "$STATE" "$GRACE"; then
+    echo "WARNING: supervision DEGRADED - $SQUAD_EVENT_PATH_DESC." >&2
+  fi
+  while IFS= read -r parked_desc; do
+    [ -n "$parked_desc" ] && echo "WARNING: supervision DEGRADED - $parked_desc." >&2
+  done < <(fm_event_path_parked_descs "$STATE" "$GRACE")
+}
+
 if [ "$needed" = false ]; then
   # Leave the unhealthy state (nothing riding on the sentry): clear so a later
   # work or event-source need + stale combination is a fresh episode even if the
   # beacon is still absent with the same key string.
   [ "$READ_ONLY" -eq 1 ] || fm_guard_clear_stale_banner
+  guard_event_path_degraded_line
   exit 0
 fi
 
@@ -223,6 +246,8 @@ else
   # restale re-prints the full banner.
   [ "$READ_ONLY" -eq 1 ] || fm_guard_clear_stale_banner
 fi
+
+guard_event_path_degraded_line
 
 # Queued wakes are an independent hazard; warn whenever they are pending, even if
 # a sentry is alive. Kept after the banner so the no-sentry alarm reads first.

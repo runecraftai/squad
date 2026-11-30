@@ -3283,21 +3283,31 @@ fm_backend_herdr_socket_path() {  # <session>
 # `api schema` read is ~220KB, so callers (the sentry) memoize this per session
 # for a process lifetime rather than probing every poll.
 fm_backend_herdr_events_capable() {  # <session>
-  local session=$1 protocol schema
+  local errf rc=0
+  errf=$(mktemp "${TMPDIR:-/tmp}/sq-herdr-probe.XXXXXX" 2>/dev/null) || errf=/dev/null
+  fm_backend_herdr_probe_capable "$errf" || rc=$?
+  [ "$errf" = /dev/null ] || rm -f "$errf" 2>/dev/null || true
+  return "$rc"
+}
+
+# fm_backend_herdr_probe_capable <errfile>: the capability verdict. Each failing
+# step names itself on stderr, with the first line herdr wrote to <errfile>.
+fm_backend_herdr_probe_capable() {  # <errfile>
+  local errf=$1 protocol schema
   case "${SQUAD_BACKEND_HERDR_EVENTS_FORCE:-}" in
     1) return 0 ;;
     0) return 1 ;;
   esac
   fm_backend_herdr_tool_check || return 1
   if [ -z "${SQUAD_BACKEND_HERDR_EVENT_READER:-}" ]; then
-    command -v python3 >/dev/null 2>&1 || return 1
+    command -v python3 >/dev/null 2>&1 || { printf 'python3 is not installed for the herdr event reader\n' >&2; return 1; }
   fi
-  protocol=$(herdr status --json 2>/dev/null | jq -r '.client.protocol // empty' 2>/dev/null)
-  case "$protocol" in ''|*[!0-9]*) return 1 ;; esac
-  [ "$protocol" -ge "$SQUAD_BACKEND_HERDR_MIN_EVENTS_PROTOCOL" ] || return 1
-  schema=$(herdr api schema --json 2>/dev/null) || return 1
-  printf '%s' "$schema" | grep -Fq 'events.subscribe' || return 1
-  printf '%s' "$schema" | grep -Fq 'pane.agent_status_changed' || return 1
+  protocol=$(herdr status --json 2>"$errf" | jq -r '.client.protocol // empty' 2>/dev/null)
+  case "$protocol" in ''|*[!0-9]*) fm_backend_probe_fail "$errf" "herdr status reports no client protocol"; return 1 ;; esac
+  [ "$protocol" -ge "$SQUAD_BACKEND_HERDR_MIN_EVENTS_PROTOCOL" ] || { fm_backend_probe_fail "$errf" "herdr client protocol $protocol is below the events minimum"; return 1; }
+  schema=$(herdr api schema --json 2>"$errf") || { fm_backend_probe_fail "$errf" "herdr api schema failed"; return 1; }
+  printf '%s' "$schema" | grep -Fq 'events.subscribe' || { fm_backend_probe_fail "$errf" "herdr api schema lacks events.subscribe"; return 1; }
+  printf '%s' "$schema" | grep -Fq 'pane.agent_status_changed' || { fm_backend_probe_fail "$errf" "herdr api schema lacks pane.agent_status_changed"; return 1; }
   return 0
 }
 
@@ -3383,6 +3393,23 @@ fm_backend_herdr_clear_transition() {  # <state_dir> <window>
   rm -f "$marker" 2>/dev/null || true
 }
 
+# fm_backend_herdr_reader_reason <stderr-file>: pass the event reader's first
+# non-blank line to this call's stderr, one control-free line capped at 200
+# bytes, so the sentry records the reader's own reason on an unusable path.
+fm_backend_herdr_reader_reason() {  # <stderr-file>
+  local line
+  line=$(grep -m1 '[^[:space:]]' "$1" 2>/dev/null | tr -d '[:cntrl:]' | cut -c1-200)
+  [ -n "$line" ] && printf '%s\n' "$line" >&2
+  return 0
+}
+
+# fm_backend_herdr_unusable_reason <reason>: name why the event path cannot run
+# before the reader starts, as one line on this call's stderr, so the sentry
+# records the concrete cause instead of a generic failure.
+fm_backend_herdr_unusable_reason() {  # <reason>
+  printf '%s\n' "$1" >&2
+}
+
 # fm_backend_herdr_wait_transition: the bounded event wait. Blocks up to
 # <timeout_secs> for one of <pane_window...> ("<session>:<pane_id>") to reach a
 # fresh `blocked` edge, then prints the normalized record and returns 0.
@@ -3395,13 +3422,13 @@ fm_backend_herdr_wait_transition() {  # <session> <timeout_secs> <state_dir> <pa
   local session=$1 timeout=$2 state=$3
   shift 3
   local windows=("$@")
-  [ "${#windows[@]}" -gt 0 ] || return 2
+  [ "${#windows[@]}" -gt 0 ] || { fm_backend_herdr_unusable_reason "no herdr push window to subscribe"; return 2; }
   if [ "${SQUAD_BACKEND_EVENTS_CAPABILITY_CONFIRMED:-0}" != 1 ]; then
-    fm_backend_herdr_events_capable "$session" || return 2
+    fm_backend_herdr_events_capable "$session" || { fm_backend_herdr_unusable_reason "herdr event path is not capable for session $session"; return 2; }
   fi
   local sock
   sock=$(fm_backend_herdr_socket_path "$session")
-  [ -n "$sock" ] || return 2
+  [ -n "$sock" ] || { fm_backend_herdr_unusable_reason "herdr control socket for session $session is unresolved"; return 2; }
 
   # Map each window to its herdr pane id (strip the leading "<session>:").
   local w pane_id
@@ -3413,7 +3440,7 @@ fm_backend_herdr_wait_transition() {  # <session> <timeout_secs> <state_dir> <pa
     fi
     pane_ids+=("$pane_id")
   done
-  [ "${#pane_ids[@]}" -gt 0 ] || return 2
+  [ "${#pane_ids[@]}" -gt 0 ] || { fm_backend_herdr_unusable_reason "no herdr pane id in the push window"; return 2; }
 
   # Start the raw-socket reader and wait for its subscription acknowledgement
   # before level reconciliation, so edges occurring during reconciliation are
@@ -3422,21 +3449,23 @@ fm_backend_herdr_wait_transition() {  # <session> <timeout_secs> <state_dir> <pa
   while IFS= read -r w; do
     reader+=("$w")
   done < <(fm_backend_herdr_event_reader_cmd)
-  [ "${#reader[@]}" -gt 0 ] || return 2
+  [ "${#reader[@]}" -gt 0 ] || { fm_backend_herdr_unusable_reason "herdr event reader command is empty"; return 2; }
 
   local fifo_dir fifo reader_pid line ws status agent raw record hit rc=1 reader_rc=0
-  fifo_dir=$(mktemp -d "${TMPDIR:-/tmp}/sq-herdr-eventwait.XXXXXX") || return 2
+  fifo_dir=$(mktemp -d "${TMPDIR:-/tmp}/sq-herdr-eventwait.XXXXXX") || { fm_backend_herdr_unusable_reason "could not create the herdr reader workspace"; return 2; }
   fifo="$fifo_dir/events"
   if ! mkfifo "$fifo" 2>/dev/null; then
     rm -rf "$fifo_dir" 2>/dev/null || true
+    fm_backend_herdr_unusable_reason "could not create the herdr reader fifo"
     return 2
   fi
-  "${reader[@]}" "$sock" "$timeout" "${pane_ids[@]}" > "$fifo" 2>/dev/null &
+  "${reader[@]}" "$sock" "$timeout" "${pane_ids[@]}" > "$fifo" 2>"$fifo_dir/reader.err" &
   reader_pid=$!
   if ! exec 9< "$fifo"; then
     kill "$reader_pid" 2>/dev/null || true
     wait "$reader_pid" 2>/dev/null || true
     rm -rf "$fifo_dir" 2>/dev/null || true
+    fm_backend_herdr_unusable_reason "could not open the herdr reader fifo"
     return 2
   fi
   if ! IFS= read -r -u 9 line || [ "$line" != "@subscribed" ]; then
@@ -3497,6 +3526,9 @@ fm_backend_herdr_wait_transition() {  # <session> <timeout_secs> <state_dir> <pa
   # runtime-disable threshold).
   wait "$reader_pid" 2>/dev/null || reader_rc=$?
   exec 9<&-
+  if [ "$rc" -eq 2 ] || { [ "$rc" -eq 1 ] && [ "$reader_rc" -ne 0 ]; }; then
+    fm_backend_herdr_reader_reason "$fifo_dir/reader.err"
+  fi
   rm -rf "$fifo_dir" 2>/dev/null || true
   [ "$rc" -eq 0 ] && return 0
   [ "$rc" -eq 2 ] && return 2

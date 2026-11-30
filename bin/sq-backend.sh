@@ -1215,6 +1215,21 @@ fm_backend_events_capable() {  # <backend> <session>
   esac
 }
 
+# fm_backend_probe_fail <errfile> <reason>: a capability probe's failing step as
+# one line on the probe's stderr - the reason, plus the first meaningful line the
+# failing backend command wrote to <errfile> - so the sentry records the cause.
+# Always returns 1.
+fm_backend_probe_fail() {  # <errfile> <reason>
+  local line
+  line=$(grep -m1 '[^[:space:]]' "$1" 2>/dev/null | tr -d '[:cntrl:]' | cut -c1-200)
+  if [ -n "$line" ]; then
+    printf '%s: %s\n' "$2" "$line" >&2
+  else
+    printf '%s\n' "$2" >&2
+  fi
+  return 1
+}
+
 # fm_backend_wait_transition: bounded wait for a fresh actionable (blocked)
 # transition on one of <pane_window...> in <session>, up to <timeout_secs>.
 # Prints the normalized transition record and returns 0 on a fresh actionable
@@ -1224,12 +1239,12 @@ fm_backend_events_capable() {  # <backend> <session>
 fm_backend_wait_transition() {  # <backend> <session> <timeout_secs> <state_dir> <pane_window...>
   local backend=$1
   shift
-  fm_backend_has_push "$backend" || return 2
-  fm_backend_source "$backend" || return 2
+  fm_backend_has_push "$backend" || { printf '%s\n' "backend $backend has no push event path" >&2; return 2; }
+  fm_backend_source "$backend" || { printf '%s\n' "backend $backend adapter could not be loaded" >&2; return 2; }
   case "$backend" in
     herdr) fm_backend_herdr_wait_transition "$@" ;;
     tuios) fm_backend_tuios_wait_transition "$@" ;;
-    *) return 2 ;;
+    *) printf '%s\n' "backend $backend has no push wait" >&2; return 2 ;;
   esac
 }
 
