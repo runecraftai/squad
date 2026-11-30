@@ -980,7 +980,7 @@ run_events "$TMP/ev.err" 1
 
 fm_write_meta "$STATE_DIR/tk50.meta" "window=owned:w1" "backend=tuios" "kind=strike"
 event_wait_or_sleep 2>> "$TMP/ev.err"
-[ -e "$PARKED_FILE" ] && grep -q '^herdr:default|' "$PARKED_FILE" \
+{ [ -e "$PARKED_FILE" ] && grep -q '^herdr:default|' "$PARKED_FILE"; } \
   || fail "a push-target move must park the herdr degradation while its windows remain: $(cat "$PARKED_FILE" 2>/dev/null || echo 'no parked record')"
 [ ! -e "$EVENT_RECORD" ] || fail "the active tuios key must not inherit the herdr record: $(cat "$EVENT_RECORD")"
 case "$(run_guard)" in
@@ -1034,7 +1034,7 @@ fm_backend_wait_transition() {
 run_events "$TMP/ev.err" 1
 fm_write_meta "$STATE_DIR/tk50.meta" "window=owned:w1" "backend=tuios" "kind=strike"
 event_wait_or_sleep 2>> "$TMP/ev.err"
-[ -e "$PARKED_FILE" ] && grep -q '^herdr:default|3|' "$PARKED_FILE" \
+{ [ -e "$PARKED_FILE" ] && grep -q '^herdr:default|3|' "$PARKED_FILE"; } \
   || fail "a parked degradation must keep the threshold count, not the running count: $(cat "$PARKED_FILE" 2>/dev/null || echo 'no parked record')"
 pass "event_wait_or_sleep: a parked degradation keeps the count that crossed the threshold after a passed re-probe"
 
@@ -1071,7 +1071,9 @@ pass "event_path_restore: a restarted sentry keys the inherited degradation by t
 reset_state
 record_live_sentry || fail "could not record a live sentry for the restart-degraded-key case"
 fm_write_meta "$STATE_DIR/tk60.meta" "window=s2:wG:pQ" "backend=herdr" "kind=strike"
+# shellcheck disable=SC2034 # Read by the sentry sourced into this shell.
 EVENT_CAP_FAIL_MAX=1
+# shellcheck disable=SC2034 # Read by the sentry sourced into this shell.
 EVENT_CAP_RETRY_BASE_SECS=1
 EVENT_CAP_RETRY_MAX_SECS=1
 PROBE_OK=1

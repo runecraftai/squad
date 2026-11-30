@@ -352,17 +352,17 @@ terminal_probe_traced() {  # <task> <signature>
 # long-lived sentry's memo stays bounded by the live supervision set.
 terminal_probe_store() {  # <task> <signature> <verdict> <logged>
   local task=$1 sig=$2 verdict=$3 logged=$4 memo=$TERMINAL_PROBE_MEMO_FILE
-  local tmp="$TERMINAL_PROBE_MEMO_FILE.tmp.$$" kept="" line
+  local tmp="$TERMINAL_PROBE_MEMO_FILE.tmp.$$" memo_lines="" line
   if [ -f "$memo" ]; then
     while IFS= read -r line; do
       [ -n "$line" ] || continue
       [ "${line%%$'\t'*}" = "$task" ] && continue
       [ -e "$STATE/${line%%$'\t'*}.meta" ] || continue
-      kept="$kept$line"$'\n'
+      memo_lines="$memo_lines$line"$'\n'
     done < "$memo"
   fi
   if {
-    [ -z "$kept" ] || printf '%s' "$kept"
+    [ -z "$memo_lines" ] || printf '%s' "$memo_lines"
     printf '%s\t%s\t%s\t%s\t%s\n' "$task" "$sig" "$(date +%s)" "$verdict" "$logged"
   } > "$tmp" 2>/dev/null; then
     mv -f -- "$tmp" "$memo" 2>/dev/null || rm -f -- "$tmp"

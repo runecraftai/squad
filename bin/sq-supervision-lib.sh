@@ -221,7 +221,9 @@ fm_event_path_record_read() {
     case "$key" in
       status) EVENT_PATH_STATUS=$value ;;
       backend) EVENT_PATH_BACKEND=$value ;;
-      key) EVENT_PATH_KEY=$value ;;
+      key)
+        # shellcheck disable=SC2034 # Read by the sentry that sources this record reader.
+        EVENT_PATH_KEY=$value ;;
       failures) EVENT_PATH_FAILURES=$value ;;
       reason) EVENT_PATH_REASON=$value ;;
       since) EVENT_PATH_SINCE=$value ;;
