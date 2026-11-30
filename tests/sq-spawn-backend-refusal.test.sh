@@ -178,6 +178,7 @@ SH
   cat > "$fakebin/tmux" <<'SH'
 #!/usr/bin/env bash
 printf '%s\n' "$*" >> "${SQUAD_FAKE_TMUX_LOG:?}"
+[ "${SQUAD_FAKE_TMUX_FAIL:-0}" = 1 ] && exit 1
 case "$*" in
   list-windows*) [ -f "${SQUAD_FAKE_TMUX_WINDOWS:-/nonexistent}" ] && cat "$SQUAD_FAKE_TMUX_WINDOWS" ;;
   *"#{pane_current_path}"*) printf '%s\n' "${SQUAD_FAKE_PANE_PATH:?}" ;;
@@ -669,9 +670,9 @@ test_interrupt_during_create_call_records_no_refusal() {
 
 # Clause (b), one owner, environment-only selection: with no config/backend, a
 # SQUAD_BACKEND that selects tuios is the base's selection, so its refused
-# dispatch is recorded. The following plain dispatch then must not quietly resolve
-# to tmux: the record refuses it and tmux is never invoked.
-test_env_selected_refusal_is_recorded_and_blocks_the_substitute() {
+# dispatch is recorded. Withdrawing that selection ends the refusal the same way a
+# config/backend change does: the record clears with a notice, never silently.
+test_env_selected_refusal_is_recorded_and_clears_when_the_selection_is_withdrawn() {
   local rec id out status
   id=backend-env-selected-refusal
   rec=$(make_case env-selected-refusal "$id" '1 2 3')
@@ -685,11 +686,68 @@ test_env_selected_refusal_is_recorded_and_blocks_the_substitute() {
   assert_grep 'backend=tuios' "$HOME_DIR/state/.backend-refusal" 'the record must name the environment-selected backend'
 
   out=$(run_spawn "$id" 1 0)
+  assert_contains "$out" 'cleared the tuios refusal' 'withdrawing the environment selection must announce the cleared refusal'
+  assert_absent "$HOME_DIR/state/.backend-refusal" 'withdrawing the environment selection must clear the record'
+  pass 'an environment-selected refusal is recorded and clears with a notice when the selection is withdrawn'
+}
+
+# Clause (b), one owner, ambient resolution: a base that selects nothing resolves to
+# the tmux default. When that default refuses, nothing was selected, so no record is
+# written and no other backend is locked out. The explicit selection of the same
+# backend, by contrast, is the base's own and must still be recorded.
+test_ambient_default_refusal_records_nothing() {
+  local rec id out status
+  id=backend-ambient-default
+  rec=$(make_case ambient-default "$id" '')
+  read_case "$rec"
+  rm -f "$HOME_DIR/config/backend"
+
+  out=$(SQUAD_FAKE_TMUX_FAIL=1 run_spawn "$id" 1 0)
   status=$?
-  [ "$status" -ne 0 ] || fail "a plain dispatch must not substitute for the refused selection: $out"
-  assert_contains "$out" 'refusing to spawn on backend=tmux' 'the plain dispatch must be refused by the standing record'
-  [ "$(tmux_invocations)" = 0 ] || fail 'the substituting backend must never be invoked after an environment-selected refusal'
-  pass 'an environment-selected refusal is recorded and blocks the plain substitute'
+  [ "$status" -ne 0 ] || fail "a refusing default backend must stop the dispatch: $out"
+  [ "$(tmux_invocations)" -gt 0 ] || fail 'the ambient default backend must be the one that refused'
+  assert_absent "$HOME_DIR/state/.backend-refusal" 'an ambient resolution must not record a refusal'
+
+  out=$(run_spawn "$id" 1 0 --backend tuios)
+  assert_not_contains "$out" 'refusing to spawn' 'a later explicit dispatch on another backend must not be refused by a record'
+  assert_absent "$HOME_DIR/state/.backend-refusal" 'a later explicit dispatch must leave no record behind'
+
+  rec=$(make_case explicit-default "$id-explicit" '')
+  read_case "$rec"
+  rm -f "$HOME_DIR/config/backend"
+  out=$(RUN_SQUAD_BACKEND=tmux SQUAD_FAKE_TMUX_FAIL=1 run_spawn "$id-explicit" 1 0)
+  status=$?
+  [ "$status" -ne 0 ] || fail "an explicitly selected refusing backend must stop the dispatch: $out"
+  assert_grep 'backend=tmux' "$HOME_DIR/state/.backend-refusal" 'an explicit selection of the refusing backend must still be recorded'
+  pass 'an ambient resolution refusal records nothing, while an explicit selection still records'
+}
+
+# Clause (a), queue: a dispatch parked behind a head that holds the session's
+# allocation queue longer than one head's budget must keep its turn rather than
+# stop at the lock. The external holder stands in for a head that is still polling.
+test_dispatch_queued_behind_a_long_head_keeps_its_turn() {
+  local rec id out status holder lockfile
+  id=backend-queued-long-head
+  rec=$(make_case queued-long-head "$id" '')
+  read_case "$rec"
+  lockfile="$CASE_DIR/runtime/.squad-tuios-workspace-owned.flock"
+  ( exec 9>"$lockfile" && flock -x 9 && exec sleep 33 ) &
+  holder=$!
+  for _ in $(seq 1 100); do
+    flock -n "$lockfile" true 2>/dev/null || break
+    sleep 0.1
+  done
+  flock -n "$lockfile" true 2>/dev/null && { kill "$holder" 2>/dev/null; fail 'the allocation queue must be held before the dispatch starts'; }
+
+  out=$(run_spawn "$id" 1 0)
+  status=$?
+  wait "$holder" 2>/dev/null || true
+  expect_code 0 "$status" "a dispatch queued behind a long head must take its turn: $out"
+  assert_not_contains "$out" 'busy behind another dispatch' 'a queued dispatch must not give up at the lock'
+  assert_absent "$HOME_DIR/state/.backend-refusal" 'waiting in the queue must record no refusal'
+  assert_grep 'backend=tuios' "$HOME_DIR/state/$id.meta" 'the queued mission must land on the configured backend'
+  [ "$(tmux_invocations)" = 0 ] || fail 'a queued dispatch must never move to another backend'
+  pass 'a dispatch queued behind a long head keeps its turn in the configured backend queue'
 }
 
 # Clause (b), contention: a dispatch that cannot take its turn in the session's
@@ -738,7 +796,9 @@ test_relaunch_provenance_read_failure_is_recorded_as_a_backend_refusal
 test_configured_refusal_is_recorded_under_an_env_override
 test_refusal_clears_when_config_no_longer_selects_the_backend
 test_interrupt_during_create_call_records_no_refusal
-test_env_selected_refusal_is_recorded_and_blocks_the_substitute
+test_env_selected_refusal_is_recorded_and_clears_when_the_selection_is_withdrawn
+test_ambient_default_refusal_records_nothing
 test_contended_allocation_queue_records_no_refusal
+test_dispatch_queued_behind_a_long_head_keeps_its_turn
 
 echo "# all sq-spawn-backend-refusal tests passed"

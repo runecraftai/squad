@@ -260,9 +260,7 @@ fm_backend_configured() {
 }
 
 # fm_backend_base_configured: the base's own config/backend selection, ignoring
-# the SQUAD_BACKEND override. The refusal latch and the divergence baseline read
-# only this, so an environment override can never make a refused configured
-# backend look unconfigured.
+# the SQUAD_BACKEND override.
 fm_backend_base_configured() {
   local line v
   if [ -f "$SQUAD_BACKEND_CONFIG_DIR/backend" ]; then
@@ -348,7 +346,7 @@ fm_backend_name() {
 #
 # Layout is the ordinary `key=value` line format every Squad record uses:
 #   backend=<name that refused>
-#   configured=<config/backend when it refused, empty when none was set>
+#   configured=<the base's explicit selection when it refused, empty when none was set>
 #   at=<UTC timestamp of the refusal>
 #   reason=<one line of the refusal, repeatable>
 #   next_action=<what clears it>
@@ -391,7 +389,7 @@ fm_backend_refusal_write() {  # <backend> <reason, one or more lines>
   tmp="$path.tmp.$$"
   {
     printf 'backend=%s\n' "$backend"
-    printf 'configured=%s\n' "$(fm_backend_base_configured)"
+    printf 'configured=%s\n' "$(fm_backend_selected)"
     printf 'at=%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
     while IFS= read -r line; do
       [ -n "$line" ] || continue

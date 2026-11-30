@@ -809,18 +809,13 @@ spawn_backend_refusal_settle() {  # <exit-status>
   [ "$status" -lt 128 ] || armed=0
   # Only a failure INSIDE a capture window is a backend refusal: everything
   # between the windows belongs to the task's own setup. The refusal record names
-  # the backend the base genuinely selects; with nothing selected, the resolved
-  # default is the selection, unless a per-task --backend chose the spawn.
-  selected=$(fm_backend_selected)
-  if [ -n "$selected" ]; then
-    owner=$selected
-  elif [ "${BACKEND_SET:-0}" -eq 0 ]; then
-    owner=${BACKEND:-}
-  else
-    owner=
-  fi
+  # only a backend the base explicitly selects; an ambient resolution (runtime
+  # auto-detection or the tmux default) selects nothing, so its refusal is never
+  # recorded and never locks out another backend.
+  owner=$(fm_backend_selected)
   if [ "$armed" != 1 ] \
      || [ -z "${BACKEND:-}" ] \
+     || [ -z "$owner" ] \
      || [ "$BACKEND" != "$owner" ]; then
     [ -z "$log" ] || rm -f "$log"
     return 0
@@ -851,19 +846,18 @@ spawn_backend_refusal_settle() {  # <exit-status>
 }
 
 # spawn_backend_refusal_guard: a refused configured backend stays refused until
-# it succeeds or the configuration stops selecting it, so nothing can quietly
-# take its place. Only a change of config/backend itself ends the refusal, and
-# only when the new value no longer names the recorded backend; an environment
-# or per-task override never does, and the clearing change is announced.
+# it succeeds or the base's explicit selection stops naming it, so nothing can
+# quietly take its place. A per-task or one-launch override never ends the
+# refusal, and a selection change that does end it is announced.
 spawn_backend_refusal_guard() {
   local recorded reason next configured stamped
   recorded=$(fm_backend_refusal_field backend)
   [ -n "$recorded" ] || return 0
-  configured=$(fm_backend_base_configured)
+  configured=$(fm_backend_selected)
   stamped=$(fm_backend_refusal_field configured)
   if [ "$configured" != "$stamped" ] && [ "$configured" != "$recorded" ]; then
     fm_backend_refusal_clear
-    echo "NOTICE: cleared the $recorded refusal: config/backend changed from '${stamped:-unset}' to '${configured:-unset}', which no longer selects $recorded" >&2
+    echo "NOTICE: cleared the $recorded refusal: the base's backend selection changed from '${stamped:-unset}' to '${configured:-unset}', which no longer selects $recorded" >&2
     return 0
   fi
   [ "$BACKEND" != "$recorded" ] || return 0

@@ -204,6 +204,15 @@ fm_backend_tuios_workspace_wait_secs() {
   esac
 }
 
+# fm_backend_tuios_lock_budget_secs: how long a dispatch waits for its turn in the
+# session's allocation queue. Each head ahead of it may hold the lock for one full
+# workspace wait, so the budget covers a bounded number of heads plus a grace
+# period; a queue deeper than that is reported as contention, never a refusal.
+fm_backend_tuios_lock_budget_secs() {
+  local heads=8
+  printf '%s' $(( $(fm_backend_tuios_workspace_wait_secs) * heads + 30 ))
+}
+
 # fm_backend_tuios_allocate_workspace: the allocation a spawn actually makes.
 # It polls this session's own inventory until a workspace frees or the wait
 # budget is spent, and only then refuses - so a workspace held by a delivered,
@@ -1608,7 +1617,7 @@ fm_backend_tuios_same_label_window() {  # <session> <task-label> -> opaque id, o
 
 fm_backend_tuios_create_task() {  # <session> <task-label> <cwd> -> opaque window ID and workspace
   (
-  local session=$1 label=$2 cwd=$3 windows id workspace lockfile lock_fd lockroot rc
+  local session=$1 label=$2 cwd=$3 windows id workspace lockfile lock_fd lockroot rc lock_deadline
   lockroot=${XDG_RUNTIME_DIR:-$SQUAD_BACKEND_CONFIG_DIR}
   # Keep a stable file separate from the legacy lock directory: flock releases
   # ownership on process exit, and this path must never be unlinked while waiters
@@ -1618,9 +1627,12 @@ fm_backend_tuios_create_task() {  # <session> <task-label> <cwd> -> opaque windo
   command -v flock >/dev/null 2>&1 || { echo "error: backend=tuios selected but 'flock' is not installed (required to serialize per-session workspace allocation)" >&2; return 1; }
   exec {lock_fd}>"$lockfile" || { echo "error: cannot open TUIOS workspace lock '$lockfile'" >&2; return 1; }
   # The lock IS this session's allocation queue: the head of the queue is the
-  # only process polling for a free workspace, so its wait must also bound how
-  # long a later dispatch waits to take its turn.
-  flock -x -w "$(( $(fm_backend_tuios_workspace_wait_secs) + 30 ))" "$lock_fd" || { echo "error: TUIOS workspace allocation for session '$session' is busy behind another dispatch; this is contention, not a backend refusal, so nothing is recorded - retry the dispatch" >&2; return 3; }
+  # only process polling for a free workspace, so a later dispatch keeps retrying
+  # for its turn through the queue budget rather than giving up behind the head.
+  lock_deadline=$((SECONDS + $(fm_backend_tuios_lock_budget_secs)))
+  until flock -x -w 1 "$lock_fd"; do
+    [ "$SECONDS" -lt "$lock_deadline" ] || { echo "error: TUIOS workspace allocation for session '$session' is busy behind another dispatch; this is contention, not a backend refusal, so nothing is recorded - retry the dispatch" >&2; return 3; }
+  done
   windows=$(fm_backend_tuios_list_windows_json "$session") || { echo "error: cannot read TUIOS window inventory for '$session'" >&2; return 1; }
   if printf '%s' "$windows" | jq -e --arg label "$label" "$SQUAD_BACKEND_TUIOS_JQ_LIB"'
     [.windows[] | select((tlabels | index($label)) != null)] | length > 0
