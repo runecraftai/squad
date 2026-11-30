@@ -20,10 +20,14 @@
 # the beacon mtime, which a healthy between-turns sentry advances every poll);
 # later guarded commands in the same episode print a one-line reminder instead.
 # Episode state lives only under state/.guard-sentry-stale-banner (volatile,
-# bounded). Independent alarms (queued wakes, worktree tangle) are never
-# suppressed by that dedup. Normal wake handling (sentry briefly down between a
-# wake and the next supervision resume) stays inside the grace window and stays
-# silent. Always exits 0: the guard warns, it never blocks.
+# bounded). Independent alarms (queued wakes, worktree tangle, a degraded event
+# path) are never suppressed by that dedup. A live sentry can still be running
+# on the poll loop alone with its push event path disabled; that degradation is
+# reported on this same surface from the record bin/sq-sentry.sh maintains, so a
+# degraded unit is never reported as an all-clear. Normal wake handling (sentry
+# briefly down between a wake and the next supervision resume) stays inside the
+# grace window and stays silent. Always exits 0: the guard warns, it never
+# blocks.
 set -u
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -222,6 +226,16 @@ else
   # Healthy again while work is still in flight: end the episode so a later
   # restale re-prints the full banner.
   [ "$READ_ONLY" -eq 1 ] || fm_guard_clear_stale_banner
+fi
+
+# A live sentry can still be running DEGRADED: the push event path is down and
+# only the poll loop is left. That is not an all-clear, so say so on the same
+# warning surface, naming the backend, the failure count, and the reason
+# (record contract: bin/sq-supervision-lib.sh's event-path section). Reported
+# every call on purpose - one line, never deduped away, and never a substitute
+# for the sentry-down banner above.
+if fm_event_path_degraded_desc "$STATE" "$GRACE"; then
+  echo "WARNING: supervision DEGRADED - $SQUAD_EVENT_PATH_DESC." >&2
 fi
 
 # Queued wakes are an independent hazard; warn whenever they are pending, even if

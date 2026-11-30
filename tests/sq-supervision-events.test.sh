@@ -5,8 +5,8 @@
 # guard lets this file source it to load
 # the functions WITHOUT acquiring the singleton lock or entering the blocking
 # loop; wake/sleep and the backend dispatchers are overridden so the exemptions,
-# capability memo, and fail-closed disable are asserted deterministically with no
-# real herdr, sentry process, or blocking sleeps.
+# capability memo, and the degraded-not-silenced failure contract are asserted
+# deterministically with no real herdr, sentry process, or blocking sleeps.
 set -u
 
 # shellcheck source=tests/lib.sh
@@ -35,12 +35,22 @@ reset_state() {
   rm -f "$STATE_DIR"/*.meta "$STATE_DIR"/*.status "$STATE_DIR"/.stand-to-queue \
     "$STATE_DIR"/.stand-to-queue.seq "$STATE_DIR"/.sentry-triage.log \
     "$STATE_DIR"/.herdr-escalated-* "$STATE_DIR"/.tuios-escalated-* "$STATE_DIR"/.tuios-prompt-* \
+    "$STATE_DIR"/.event-path-* "$STATE_DIR"/.last-sentry-beat "$STATE_DIR"/.guard-sentry-stale-banner \
     "$TMP"/panes "$TMP"/wtcalls "$TMP"/wtcalled 2>/dev/null || true
+  rm -rf "$STATE_DIR/.sentry.lock" 2>/dev/null || true
   : > "$WAKE_LOG"
   : > "$SLEEP_LOG"
   _event_cap_key=""
   _event_cap_ok=0
   _event_cap_fails=0
+  _event_cap_degraded=0
+  _event_cap_since=0
+  _event_cap_retry_at=0
+  _event_cap_backoff=0
+  _event_cap_reason=""
+  EVENT_CAP_FAIL_MAX=${SQUAD_EVENT_CAP_FAIL_MAX:-3}
+  EVENT_CAP_RETRY_BASE_SECS=${SQUAD_EVENT_CAP_RETRY_BASE_SECS:-60}
+  EVENT_CAP_RETRY_MAX_SECS=${SQUAD_EVENT_CAP_RETRY_MAX_SECS:-900}
 }
 
 mkrec() {  # <pane_id> <status>
@@ -154,21 +164,169 @@ event_wait_or_sleep
 grep -q 'SLEEP' "$SLEEP_LOG" || fail "a tmux-only home must sleep POLL exactly as before"
 pass "event_wait_or_sleep: a home with no push-capable window is inert (sleeps POLL, never touches the event path)"
 
-# --- event_wait_or_sleep: runtime failures disable the event path (fail-closed)
+# --- event_wait_or_sleep: runtime failures report DEGRADED, never silence -----
+#
+# A capability that keeps failing must degrade visibly and keep retrying. The
+# three cases below are the contract: the threshold publishes a durable record
+# and a commander-visible line naming the count and the reason; a path that
+# recovers re-enables itself and says so; a path that stays dead keeps the unit
+# out of all-clear on every later cycle. The guard surface is driven for real
+# (bin/sq-guard.sh) rather than asserted from source, so the commander-visible
+# line is proven by executed output.
+
+ROOT_FIXTURE="$TMP/root"
+mkdir -p "$ROOT_FIXTURE"
+EVENT_RECORD="$STATE_DIR/.event-path-degraded"
+
+# Record a live identity-matched sentry for this base so the guard's healthy path
+# is real (bin/sq-guard.sh reads state/.sentry.lock + a fresh beacon).
+record_live_sentry() {
+  local identity
+  identity=$(SQUAD_STATE_OVERRIDE="$STATE_DIR" bash -c '. "$1"; fm_pid_identity "$2"' _ "$ROOT/bin/sq-stand-to-lib.sh" "$$") || return 1
+  mkdir -p "$STATE_DIR/.sentry.lock"
+  printf '%s\n' "$$" > "$STATE_DIR/.sentry.lock/pid"
+  printf '%s\n' "$TMP" > "$STATE_DIR/.sentry.lock/sq-home"
+  printf '%s\n' "$ROOT/bin/sq-sentry.sh" > "$STATE_DIR/.sentry.lock/sentry-path"
+  printf '%s\n' "$identity" > "$STATE_DIR/.sentry.lock/pid-identity"
+  touch "$STATE_DIR/.last-sentry-beat"
+}
+
+# The guard as Squad actually invokes it, against this case's base.
+run_guard() {
+  SQUAD_ROOT_OVERRIDE="$ROOT_FIXTURE" \
+    SQUAD_BASE="$TMP" \
+    SQUAD_GUARD_GRACE=999 \
+    SQUAD_SUPERVISION_MODEL=persistent \
+    "$ROOT/bin/sq-guard.sh" 2>&1
+}
+
+# Drive the splice with event reader stderr captured, so the recorded reason is
+# the backend's own words rather than a guess.
+run_events() {  # <stderr-file> <cycles>
+  local err=$1 cycles=$2 i=0
+  while [ "$i" -lt "$cycles" ]; do
+    event_wait_or_sleep 2>> "$err"
+    i=$((i + 1))
+  done
+}
+
+# --- case 1: failing path -> visible degraded report -------------------------
 
 reset_state
+record_live_sentry || fail "could not record a live sentry for the guard case"
+[ -z "$(run_guard)" ] || fail "baseline: a healthy supervised unit with no degradation must stay silent on the guard surface"
 fm_write_meta "$STATE_DIR/tk5.meta" "window=default:wG:pQ" "backend=herdr" "kind=strike"
-export EVENT_CAP_FAIL_MAX=2
+EVENT_CAP_FAIL_MAX=3
+EVENT_CAP_RETRY_BASE_SECS=60
+EVENT_CAP_RETRY_MAX_SECS=60
+# shellcheck disable=SC2329 # Runtime overrides called by the isolated sentry.
+fm_backend_events_capable() { return 0; }
+# shellcheck disable=SC2329 # Runtime overrides called by the isolated sentry.
+fm_backend_wait_transition() { printf 'cannot connect to the tuios daemon socket\n' >&2; return 2; }
+: > "$TMP/ev.err"
+run_events "$TMP/ev.err" 3
+[ -e "$EVENT_RECORD" ] || fail "three consecutive reader failures must publish the durable degradation record"
+grep -q '^status=degraded$' "$EVENT_RECORD" || fail "the record must mark the path degraded: $(cat "$EVENT_RECORD")"
+grep -q '^backend=herdr$' "$EVENT_RECORD" || fail "the record must name the disabled backend: $(cat "$EVENT_RECORD")"
+grep -q '^failures=3$' "$EVENT_RECORD" || fail "the record must carry the failure count: $(cat "$EVENT_RECORD")"
+grep -qF 'cannot connect to the tuios daemon socket' "$EVENT_RECORD" || fail "the record must carry the reader's own reason: $(cat "$EVENT_RECORD")"
+grep -q 'DEGRADED' "$TMP/ev.err" || fail "the sentry must say out loud that the event path degraded: $(cat "$TMP/ev.err")"
+guard_out=$(run_guard)
+case "$guard_out" in
+  *'DEGRADED'*) : ;;
+  *) fail "the guard surface must report the degraded event path: '$guard_out'" ;;
+esac
+case "$guard_out" in
+  *'3 consecutive reader failures'*) : ;;
+  *) fail "the guard line must name the failure count: '$guard_out'" ;;
+esac
+case "$guard_out" in
+  *'cannot connect to the tuios daemon socket'*) : ;;
+  *) fail "the guard line must name the reason: '$guard_out'" ;;
+esac
+case "$guard_out" in
+  *'WATCHER DOWN'*) fail "a live sentry reporting a degraded path is not a sentry-down banner: '$guard_out'" ;;
+  *) : ;;
+esac
+pass "event_wait_or_sleep: three reader failures publish a durable degraded record and a guard line naming the count and the reason"
+
+# --- case 2: failure then recovery -> re-enabled and reported --------------
+
+reset_state
+record_live_sentry || fail "could not record a live sentry for the recovery case"
+fm_write_meta "$STATE_DIR/tk6.meta" "window=default:wG:pQ" "backend=herdr" "kind=strike"
+EVENT_CAP_FAIL_MAX=2
+EVENT_CAP_RETRY_BASE_SECS=1
+EVENT_CAP_RETRY_MAX_SECS=1
 # shellcheck disable=SC2329 # Runtime overrides called by the isolated sentry.
 fm_backend_events_capable() { return 0; }
 # shellcheck disable=SC2329 # Runtime overrides called by the isolated sentry.
 fm_backend_wait_transition() { printf 'WT\n' >> "$TMP/wtcalls"; return 2; }
 : > "$TMP/wtcalls"
-event_wait_or_sleep   # fails=1
-event_wait_or_sleep   # fails=2 -> disable
-event_wait_or_sleep   # disabled: sleeps without calling wait_transition
+: > "$TMP/ev.err"
+run_events "$TMP/ev.err" 2
+[ -e "$EVENT_RECORD" ] || fail "the recovery case must first reach the degraded state"
+# The reader works again; the bounded retry window has to elapse before the next
+# attempt because that is the whole point of the backoff.
+# shellcheck disable=SC2329 # Runtime overrides called by the isolated sentry.
+fm_backend_wait_transition() { return 1; }
+command sleep 1.2
+event_wait_or_sleep 2>> "$TMP/ev.err"
+[ ! -e "$EVENT_RECORD" ] || fail "a recovered event path must clear the degradation record: $(cat "$EVENT_RECORD")"
+grep -q 'RECOVERED' "$TMP/ev.err" || fail "a recovered event path must say it recovered: $(cat "$TMP/ev.err")"
+[ -z "$(run_guard)" ] || fail "a recovered event path must leave the guard surface silent again"
+# Re-enabled for real, not just a cleared flag: the next cycle waits again.
 WTN=$(wc -l < "$TMP/wtcalls" | tr -d '[:space:]')
-[ "$WTN" = 2 ] || fail "after EVENT_CAP_FAIL_MAX connect failures the event path must be disabled for the process (expected 2 wait_transition calls, got $WTN)"
-pass "event_wait_or_sleep: consecutive event-path failures disable the fast-path and revert to pure polling (fail-closed)"
+# shellcheck disable=SC2329 # Runtime overrides called by the isolated sentry.
+fm_backend_wait_transition() { printf 'WT\n' >> "$TMP/wtcalls"; return 1; }
+event_wait_or_sleep 2>> "$TMP/ev.err"
+WTN2=$(wc -l < "$TMP/wtcalls" | tr -d '[:space:]')
+[ "$WTN2" -gt "$WTN" ] || fail "a recovered event path must keep taking the fast path (wait calls $WTN -> $WTN2)"
+pass "event_wait_or_sleep: a recovered reader clears the record, reports RECOVERED, and keeps taking the fast path"
+
+# --- case 3: a path that stays dead never reports all-clear -----------------
+
+reset_state
+record_live_sentry || fail "could not record a live sentry for the sticky case"
+fm_write_meta "$STATE_DIR/tk7.meta" "window=default:wG:pQ" "backend=herdr" "kind=strike"
+# shellcheck disable=SC2034 # Read by the sourced sentry's event-wait splice.
+EVENT_CAP_FAIL_MAX=2
+# shellcheck disable=SC2034 # Read by the sourced sentry's event-wait splice.
+EVENT_CAP_RETRY_BASE_SECS=1
+EVENT_CAP_RETRY_MAX_SECS=2
+# shellcheck disable=SC2329 # Runtime overrides called by the isolated sentry.
+fm_backend_events_capable() { return 0; }
+# shellcheck disable=SC2329 # Runtime overrides called by the isolated sentry.
+fm_backend_wait_transition() { printf 'WT\n' >> "$TMP/wtcalls"; printf 'daemon socket refused\n' >&2; return 2; }
+: > "$TMP/wtcalls"
+: > "$TMP/ev.err"
+run_events "$TMP/ev.err" 2
+before_checked=$(sed -n 's/^checked=//p' "$EVENT_RECORD")
+# Two cycles inside the backoff window: the record must stay current (a live
+# sentry owns it) and the guard must keep reporting degraded, never all-clear.
+i=0
+while [ "$i" -lt 2 ]; do
+  event_wait_or_sleep 2>> "$TMP/ev.err"
+  guard_out=$(run_guard)
+  case "$guard_out" in
+    *'DEGRADED'*) : ;;
+    *) fail "a dead event path must keep the unit out of all-clear on every cycle: '$guard_out'" ;;
+  esac
+  i=$((i + 1))
+done
+[ -e "$EVENT_RECORD" ] || fail "the record must survive while the path stays down"
+after_checked=$(sed -n 's/^checked=//p' "$EVENT_RECORD")
+[ -n "$after_checked" ] && [ "$after_checked" -ge "$before_checked" ] \
+  || fail "a live sentry must keep the record current (checked $before_checked -> $after_checked)"
+# Bounded retry, not a latch: once the backoff window elapses the splice tries
+# the reader again, and the retry cost doubles up to the configured cap.
+before_calls=$(wc -l < "$TMP/wtcalls" | tr -d '[:space:]')
+command sleep 1.2
+event_wait_or_sleep 2>> "$TMP/ev.err"
+after_calls=$(wc -l < "$TMP/wtcalls" | tr -d '[:space:]')
+[ "$after_calls" -gt "$before_calls" ] || fail "a dead event path must keep retrying after the backoff, got $before_calls -> $after_calls reader attempts"
+[ "$_event_cap_backoff" -le "$EVENT_CAP_RETRY_MAX_SECS" ] || fail "retry backoff must stay bounded, got $_event_cap_backoff"
+[ "$_event_cap_backoff" -gt 1 ] || fail "a repeated failure must widen the retry backoff, got $_event_cap_backoff"
+pass "event_wait_or_sleep: a path that stays dead keeps reporting degraded and keeps retrying on a bounded backoff"
 
 echo "# sq-supervision-events.test.sh: all assertions passed"

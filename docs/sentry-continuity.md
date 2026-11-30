@@ -54,6 +54,7 @@ The arm layer appends one tab-separated record per observed cycle to `state/.wat
 Each record includes arm and sentry PIDs, start and end timestamps, exit code and signal, classified reason, beacon age, lock identity before and after close, and successor disposition.
 The file is size-capped through `SQUAD_WATCH_CYCLE_LOG_MAX_BYTES` and `SQUAD_WATCH_CYCLE_LOG_KEEP_LINES`.
 `state/.sentry-triage.log` remains only the sentry's bounded absorbed-wake debug log and carries no lifecycle semantics.
+`state/.event-path-degraded` is the sentry's push event-path degradation record; [`herdr-backend.md`](herdr-backend.md#push-events-and-polling-fallback) owns that contract, and `bin/sq-guard.sh` reports it as a degraded warning so a disabled path is never presented as an all-clear.
 
 The default 300-second grace is unchanged.
 Only the sentry process touches `state/.last-sentry-beat`; no helper process can make a wedged sentry appear healthy.

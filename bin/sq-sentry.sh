@@ -153,6 +153,10 @@ mkdir -p "$STATE"
 . "$SCRIPT_DIR/sq-busy-lib.sh"
 # shellcheck source=bin/sq-stall-detect.sh
 . "$SCRIPT_DIR/sq-stall-detect.sh"
+# The event-path degradation record: written below, and read by the guard and
+# health surfaces that must never report an all-clear over a disabled path.
+# shellcheck source=bin/sq-supervision-lib.sh
+. "$SCRIPT_DIR/sq-supervision-lib.sh"
 
 WATCH_LOCK="$STATE/.sentry.lock"
 WATCH_PATH="$SCRIPT_DIR/sq-sentry.sh"
@@ -220,18 +224,31 @@ STALE_ESCALATE_SECS=${SQUAD_STALE_ESCALATE_SECS:-240}  # idle secs before a prov
 # longer than the wedge threshold, but finite so a forgotten hold cannot rot invisibly.
 PAUSE_RESURFACE_SECS=${SQUAD_PAUSE_RESURFACE_SECS:-$SQUAD_PAUSE_RESURFACE_SECS_DEFAULT}
 PAUSE_MAX_SECS=${SQUAD_PAUSE_MAX_SECS:-3600}  # one age-out escalation per declared pause
-# Consecutive event-path failures (fm_backend_wait_transition returning 2 -
-# connect/subscribe failure) before the push fast-path is disabled for the rest
-# of this sentry process and the loop reverts to pure polling (report section
-# 5c trigger 3: proven-unreliable-at-runtime). A sentry restart re-probes
-# capability, so a transient herdr hiccup self-heals on the next cycle chain.
+# Consecutive reader failures (fm_backend_wait_transition returning 2 -
+# connect/subscribe failure) before the push fast-path is reported DEGRADED.
+# Crossing it never silences the path: the record in state/.event-path-degraded
+# names the backend, the count, and the reason for the guard and health
+# surfaces, and the loop keeps retrying with bounded exponential backoff
+# (EVENT_CAP_RETRY_BASE_SECS doubling to EVENT_CAP_RETRY_MAX_SECS), re-enabling
+# and saying so as soon as a wait or a capability re-probe succeeds again.
 EVENT_CAP_FAIL_MAX=${SQUAD_EVENT_CAP_FAIL_MAX:-3}
+EVENT_CAP_RETRY_BASE_SECS=${SQUAD_EVENT_CAP_RETRY_BASE_SECS:-60}
+EVENT_CAP_RETRY_MAX_SECS=${SQUAD_EVENT_CAP_RETRY_MAX_SECS:-900}
+case "$EVENT_CAP_RETRY_BASE_SECS" in ''|*[!0-9]*|0) EVENT_CAP_RETRY_BASE_SECS=60 ;; esac
+case "$EVENT_CAP_RETRY_MAX_SECS" in ''|*[!0-9]*|0) EVENT_CAP_RETRY_MAX_SECS=900 ;; esac
+[ "$EVENT_CAP_RETRY_MAX_SECS" -ge "$EVENT_CAP_RETRY_BASE_SECS" ] || EVENT_CAP_RETRY_MAX_SECS=$EVENT_CAP_RETRY_BASE_SECS
 # Per-process memo for the push-capability probe (fm_backend_events_capable runs
 # a ~220KB `herdr api schema` read, too heavy to repeat every poll). Keyed by
-# "<backend>:<session>"; re-probed only when that key changes.
+# "<backend>:<session>"; re-probed only when that key changes, and on each
+# bounded retry while the path is degraded.
 _event_cap_key=""
 _event_cap_ok=0
 _event_cap_fails=0
+_event_cap_degraded=0     # 1 once the degraded record is published
+_event_cap_since=0        # epoch of the failure that crossed the threshold
+_event_cap_retry_at=0     # epoch when the next retry attempt is allowed
+_event_cap_backoff=0      # current retry backoff, seconds
+_event_cap_reason=""      # reason from the failure that last degraded the path
 # The shared current-state projection behind window_is_terminal_and_agentless
 # forks sq-crew-state.sh, which may make a bounded drill call. The sentry keeps
 # its verdict per task generation instead of re-reading it for every agentless
@@ -1269,15 +1286,63 @@ heartbeat_scan_finds_actionable() {
 # verified subscribe verb), it replaces the blind `sleep POLL` with a bounded
 # wait on the backend's native transition stream, so an operator going
 # `blocked` wakes the supervisor sub-second instead of after the stale-pane
-# wedge timer. For every other base - no push-capable window, backend not
-# capable, or the event path proven unreliable this process - it sleeps POLL,
-# byte-for-byte today's behavior. The poll loop above still runs every cycle, so
-# this only ever SHORTENS latency; it can never drop an escalation (the poll
-# loop is the permanent fail-closed backstop). This preserves the single live
-# supervision cycle: the reader is a short-lived subprocess of THIS sentry, not
-# a second sentry, so every guard/beacon/arm/turn-end mechanism is unchanged.
+# wedge timer. For every other base - no push-capable window, or backend not
+# capable - it sleeps POLL, byte-for-byte today's behavior. The poll loop above
+# still runs every cycle, so this only ever SHORTENS latency; it can never drop
+# an escalation (the poll loop is the permanent fail-closed backstop). This
+# preserves the single live supervision cycle: the reader is a short-lived
+# subprocess of THIS sentry, not a second sentry, so every guard/beacon/arm/
+# turn-end mechanism is unchanged.
+#
+# A reader that keeps failing is a DEGRADED path, never an off switch: crossing
+# EVENT_CAP_FAIL_MAX publishes the durable degradation record the guard and
+# health surfaces read (naming the backend, the failure count, and the reason),
+# keeps polling, and retries on a bounded exponential backoff. A retry that
+# works - a real wait, or a successful capability re-probe - re-enables the path
+# and reports the recovery, clearing the record.
+
+# event_path_degrade <backend> <reason>: publish or refresh the degradation
+# record and schedule the next bounded retry. Never exits; reporting can never
+# take supervision down.
+event_path_degrade() {
+  local backend=$1 reason=$2 now
+  now=$(date +%s)
+  _event_cap_reason=$reason
+  if [ "$_event_cap_degraded" = 1 ]; then
+    _event_cap_backoff=$((_event_cap_backoff * 2))
+    [ "$_event_cap_backoff" -le "$EVENT_CAP_RETRY_MAX_SECS" ] || _event_cap_backoff=$EVENT_CAP_RETRY_MAX_SECS
+  else
+    _event_cap_degraded=1
+    _event_cap_since=$now
+    _event_cap_backoff=$EVENT_CAP_RETRY_BASE_SECS
+  fi
+  _event_cap_ok=0
+  _event_cap_retry_at=$((now + _event_cap_backoff))
+  printf 'sentry: event path DEGRADED - %s disabled after %s consecutive reader failures (%s); still polling, retrying in %ss\n' \
+    "$backend" "$_event_cap_fails" "$reason" "$_event_cap_backoff" >&2
+  fm_event_path_record_write "$STATE" "$backend" "$_event_cap_fails" "$reason" "$_event_cap_since"
+}
+
+# event_path_recover <backend> [quiet]: close a degradation episode. Reports
+# the recovery when one was open unless 'quiet' is passed (the path stopped
+# applying at all, which is not a recovery), and always restores a clean state.
+event_path_recover() {
+  local backend=$1 mode=${2:-loud}
+  if [ "$_event_cap_degraded" = 1 ] && [ "$mode" != quiet ]; then
+    printf 'sentry: event path RECOVERED - %s usable again after %s consecutive reader failures\n' \
+      "$backend" "$_event_cap_fails" >&2
+  fi
+  [ "$_event_cap_degraded" != 1 ] || fm_event_path_record_clear "$STATE"
+  _event_cap_degraded=0
+  _event_cap_since=0
+  _event_cap_retry_at=0
+  _event_cap_backoff=0
+  _event_cap_reason=""
+  return 0
+}
+
 event_wait_or_sleep() {
-  local w b session first_backend="" first_session="" rec rc
+  local w b session first_backend="" first_session="" rec rc now detail errfile
   local windows=()
   while IFS= read -r w; do
     b=$(window_backend "$w")
@@ -1299,12 +1364,16 @@ event_wait_or_sleep() {
   done < <(recorded_windows)
 
   if [ "${#windows[@]}" -eq 0 ]; then
+    # No push-capable window on this base: the event path does not apply, so a
+    # record left by an earlier cycle would be a stale claim about this unit.
+    event_path_recover tmux quiet
     sleep "$POLL"
     return
   fi
 
   # Memoized capability probe (fm_backend_events_capable runs a heavy schema
-  # read); re-probed only when the backend/session key changes.
+  # read); re-probed only when the backend/session key changes, and on each
+  # bounded retry below.
   if [ "$_event_cap_key" != "$first_backend:$first_session" ]; then
     _event_cap_key="$first_backend:$first_session"
     if fm_backend_events_capable "$first_backend" "$first_session"; then
@@ -1313,36 +1382,74 @@ event_wait_or_sleep() {
       _event_cap_ok=0
     fi
     _event_cap_fails=0
+    event_path_recover "$first_backend" quiet
+  fi
+
+  if [ "$_event_cap_degraded" = 1 ]; then
+    now=$(date +%s)
+    if [ "$now" -lt "$_event_cap_retry_at" ]; then
+      # Inside the backoff window: keep the record fresh (a live sentry still
+      # owns this degradation) and take the ordinary poll.
+      fm_event_path_record_write "$STATE" "$first_backend" "$_event_cap_fails" \
+        "$_event_cap_reason" "$_event_cap_since"
+      sleep "$POLL"
+      return
+    fi
+    # Bounded retry: the capability probe itself may be what was broken, so it
+    # is re-run before the wait is attempted again.
+    if fm_backend_events_capable "$first_backend" "$first_session"; then
+      _event_cap_ok=1
+    else
+      _event_cap_fails=$((_event_cap_fails + 1))
+      event_path_degrade "$first_backend" "capability probe failed"
+      sleep "$POLL"
+      return
+    fi
   fi
   if [ "$_event_cap_ok" != 1 ]; then
+    # Never capable on this base (a version/schema gate, not a runtime
+    # failure): the poll loop is the whole path, exactly as before.
     sleep "$POLL"
     return
   fi
 
   # Keep a clean no-event return from triggering the caller's errexit. A
   # command substitution assignment is itself a failing simple command when
-  # the backend reports its normal "wait elapsed" result (rc=1).
-  if rec=$(SQUAD_BACKEND_EVENTS_CAPABILITY_CONFIRMED=1 fm_backend_wait_transition "$first_backend" "$first_session" "$POLL" "$STATE" "${windows[@]}" ); then
+  # the backend reports its normal "wait elapsed" result (rc=1). The reader's
+  # stderr is kept so a failure records the backend's own reason rather than a
+  # guess.
+  errfile="$STATE/.event-path-reader.err"
+  if rec=$(SQUAD_BACKEND_EVENTS_CAPABILITY_CONFIRMED=1 fm_backend_wait_transition "$first_backend" "$first_session" "$POLL" "$STATE" "${windows[@]}" 2>"$errfile"); then
     rc=0
   else
     rc=$?
   fi
   case "$rc" in
     0)
+      event_path_recover "$first_backend"
       _event_cap_fails=0
       handle_push_transition "$first_backend" "$first_session" "$rec"
       ;;
     2)
-      # Event path unusable this cycle (connect/subscribe failure). Sleep the
-      # budget and count toward the runtime-disable threshold; past it, drop to
-      # pure polling for the rest of this sentry process.
+      # Event path unusable this cycle (connect/subscribe failure). Count toward
+      # the reported-degraded threshold, stay on the poll loop, and once past it
+      # keep retrying on the bounded backoff instead of switching off.
       _event_cap_fails=$((_event_cap_fails + 1))
-      [ "$_event_cap_fails" -ge "$EVENT_CAP_FAIL_MAX" ] && _event_cap_ok=0
+      if [ "$_event_cap_fails" -ge "$EVENT_CAP_FAIL_MAX" ]; then
+        detail=$(head -n 1 "$errfile" 2>/dev/null | tr -d '\r' | cut -c1-200)
+        if [ -n "$detail" ]; then
+          event_path_degrade "$first_backend" "connect/subscribe failure: $detail"
+        else
+          event_path_degrade "$first_backend" "connect/subscribe failure"
+        fi
+      fi
       sleep "$POLL"
       ;;
     *)
       # 1: a clean full-budget wait with no actionable edge - the reader already
-      # blocked ~POLL, so just continue; the next cycle re-scans.
+      # blocked ~POLL and proved the path works, so just continue; the next
+      # cycle re-scans.
+      event_path_recover "$first_backend"
       _event_cap_fails=0
       ;;
   esac
