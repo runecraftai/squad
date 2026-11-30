@@ -3283,21 +3283,31 @@ fm_backend_herdr_socket_path() {  # <session>
 # `api schema` read is ~220KB, so callers (the sentry) memoize this per session
 # for a process lifetime rather than probing every poll.
 fm_backend_herdr_events_capable() {  # <session>
-  local session=$1 protocol schema
+  local errf rc=0
+  errf=$(mktemp "${TMPDIR:-/tmp}/sq-herdr-probe.XXXXXX" 2>/dev/null) || errf=/dev/null
+  fm_backend_herdr_probe_capable "$errf" || rc=$?
+  [ "$errf" = /dev/null ] || rm -f "$errf" 2>/dev/null || true
+  return "$rc"
+}
+
+# fm_backend_herdr_probe_capable <errfile>: the capability verdict. Each failing
+# step names itself on stderr, with the first line herdr wrote to <errfile>.
+fm_backend_herdr_probe_capable() {  # <errfile>
+  local errf=$1 protocol schema
   case "${SQUAD_BACKEND_HERDR_EVENTS_FORCE:-}" in
     1) return 0 ;;
     0) return 1 ;;
   esac
   fm_backend_herdr_tool_check || return 1
   if [ -z "${SQUAD_BACKEND_HERDR_EVENT_READER:-}" ]; then
-    command -v python3 >/dev/null 2>&1 || return 1
+    command -v python3 >/dev/null 2>&1 || { printf 'python3 is not installed for the herdr event reader\n' >&2; return 1; }
   fi
-  protocol=$(herdr status --json 2>/dev/null | jq -r '.client.protocol // empty' 2>/dev/null)
-  case "$protocol" in ''|*[!0-9]*) return 1 ;; esac
-  [ "$protocol" -ge "$SQUAD_BACKEND_HERDR_MIN_EVENTS_PROTOCOL" ] || return 1
-  schema=$(herdr api schema --json 2>/dev/null) || return 1
-  printf '%s' "$schema" | grep -Fq 'events.subscribe' || return 1
-  printf '%s' "$schema" | grep -Fq 'pane.agent_status_changed' || return 1
+  protocol=$(herdr status --json 2>"$errf" | jq -r '.client.protocol // empty' 2>/dev/null)
+  case "$protocol" in ''|*[!0-9]*) fm_backend_probe_fail "$errf" "herdr status reports no client protocol"; return 1 ;; esac
+  [ "$protocol" -ge "$SQUAD_BACKEND_HERDR_MIN_EVENTS_PROTOCOL" ] || { fm_backend_probe_fail "$errf" "herdr client protocol $protocol is below the events minimum"; return 1; }
+  schema=$(herdr api schema --json 2>"$errf") || { fm_backend_probe_fail "$errf" "herdr api schema failed"; return 1; }
+  printf '%s' "$schema" | grep -Fq 'events.subscribe' || { fm_backend_probe_fail "$errf" "herdr api schema lacks events.subscribe"; return 1; }
+  printf '%s' "$schema" | grep -Fq 'pane.agent_status_changed' || { fm_backend_probe_fail "$errf" "herdr api schema lacks pane.agent_status_changed"; return 1; }
   return 0
 }
 

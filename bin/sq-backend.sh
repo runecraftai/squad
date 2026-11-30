@@ -1215,6 +1215,21 @@ fm_backend_events_capable() {  # <backend> <session>
   esac
 }
 
+# fm_backend_probe_fail <errfile> <reason>: a capability probe's failing step as
+# one line on the probe's stderr - the reason, plus the first meaningful line the
+# failing backend command wrote to <errfile> - so the sentry records the cause.
+# Always returns 1.
+fm_backend_probe_fail() {  # <errfile> <reason>
+  local line
+  line=$(grep -m1 '[^[:space:]]' "$1" 2>/dev/null | tr -d '[:cntrl:]' | cut -c1-200)
+  if [ -n "$line" ]; then
+    printf '%s: %s\n' "$2" "$line" >&2
+  else
+    printf '%s\n' "$2" >&2
+  fi
+  return 1
+}
+
 # fm_backend_wait_transition: bounded wait for a fresh actionable (blocked)
 # transition on one of <pane_window...> in <session>, up to <timeout_secs>.
 # Prints the normalized transition record and returns 0 on a fresh actionable

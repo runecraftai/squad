@@ -1225,10 +1225,20 @@ fm_backend_tuios_poll_transition() {  # <state_dir> <session> <window>
 # so older supported TUIOS versions continue using the ordinary level-reconcile
 # poll.
 fm_backend_tuios_events_capable() {
-  local catalog bin
+  local bin errf rc=0
   bin=$(fm_backend_tuios_bin)
-  command -v python3 >/dev/null 2>&1 || return 1
-  catalog=$("$bin" list-verbs --json 2>/dev/null) || return 1
+  command -v python3 >/dev/null 2>&1 || { printf 'python3 is not installed for the tuios event reader\n' >&2; return 1; }
+  errf=$(mktemp "${TMPDIR:-/tmp}/sq-tuios-probe.XXXXXX" 2>/dev/null) || errf=/dev/null
+  fm_backend_tuios_probe_catalog "$bin" "$errf" || rc=$?
+  [ "$errf" = /dev/null ] || rm -f "$errf" 2>/dev/null || true
+  return "$rc"
+}
+
+# fm_backend_tuios_probe_catalog <bin> <errfile>: the daemon catalog must list a
+# subscribe verb with the session/types params and the seq/boot_id returns.
+fm_backend_tuios_probe_catalog() {  # <bin> <errfile>
+  local catalog
+  catalog=$("$1" list-verbs --json 2>"$2") || { fm_backend_probe_fail "$2" "tuios list-verbs failed"; return 1; }
   printf '%s' "$catalog" | jq -e '
     (.verbs | type) == "array"
     and any(.verbs[]; (.verb == "subscribe")
@@ -1236,7 +1246,8 @@ fm_backend_tuios_events_capable() {
       and ([.params[]?.name] | index("types") != null)
       and ([.returns[]?.name] | index("seq") != null)
       and ([.returns[]?.name] | index("boot_id") != null))
-  ' >/dev/null 2>&1
+  ' >/dev/null 2>&1 || { fm_backend_probe_fail "$2" "tuios daemon catalog lacks the subscribe verb"; return 1; }
+  return 0
 }
 
 # fm_backend_tuios_reader_reason <stderr-file>: pass the event reader's first

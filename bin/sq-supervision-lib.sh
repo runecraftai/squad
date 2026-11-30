@@ -129,27 +129,59 @@ fm_event_path_clean() {
   printf '%s' "$1" | tr '\t\r\n' '   ' | tr -d '[:cntrl:]' | cut -c1-400
 }
 
-# state/.event-path-confirmed holds the backend:session key whose capability
-# probe last passed. Confirmation belongs to that key, not to one sentry
-# process, so a restarted sentry honours it.
+# state/.event-path-confirmed holds the backend:session keys whose capability
+# probe passed, one per line, most recent last. Confirmation belongs to each key,
+# not to one sentry process, so a restarted sentry honours it, and a switch to
+# another push window does not demote a confirmed key. The set is bounded: the
+# oldest key is evicted past EVENT_PATH_CONFIRMED_MAX.
 EVENT_PATH_CONFIRMED_NAME=.event-path-confirmed
+EVENT_PATH_CONFIRMED_MAX=8
 
-# fm_event_path_confirmed_read <state-dir>: print the confirmed key, or nothing.
+# fm_event_path_confirmed_read <state-dir>: print the most recently confirmed key, or nothing.
 fm_event_path_confirmed_read() {
-  local file key=""
+  local file line key=""
   file="$1/$EVENT_PATH_CONFIRMED_NAME"
   [ -e "$file" ] || return 0
-  IFS= read -r key < "$file" 2>/dev/null || true
+  while IFS= read -r line || [ -n "$line" ]; do
+    [ -z "$line" ] || key=$line
+  done < "$file" 2>/dev/null
   printf '%s' "$key"
 }
 
+# fm_event_path_confirmed_has <state-dir> <backend:session>: 0 when that key's
+# capability probe passed and is still remembered.
+fm_event_path_confirmed_has() {
+  local file line
+  file="$1/$EVENT_PATH_CONFIRMED_NAME"
+  [ -e "$file" ] || return 1
+  while IFS= read -r line || [ -n "$line" ]; do
+    [ "$line" = "$2" ] && return 0
+  done < "$file" 2>/dev/null
+  return 1
+}
+
 # fm_event_path_confirmed_write <state-dir> <backend:session>: record the key a
-# capability probe just passed for. Always returns 0.
+# capability probe just passed for, moving it to the most-recent slot and keeping
+# at most EVENT_PATH_CONFIRMED_MAX keys. Always returns 0.
 fm_event_path_confirmed_write() {
-  local state=$1 key=$2 file tmp
+  local state=$1 key file tmp line start=0
+  local keys=()
+  key=$(fm_event_path_clean "$2")
   file="$state/$EVENT_PATH_CONFIRMED_NAME"
   tmp="$file.tmp.$$"
-  printf '%s\n' "$(fm_event_path_clean "$key")" > "$tmp" 2>/dev/null && mv -f "$tmp" "$file" 2>/dev/null
+  if [ -e "$file" ]; then
+    while IFS= read -r line || [ -n "$line" ]; do
+      line=$(fm_event_path_clean "$line")
+      if [ -n "$line" ] && [ "$line" != "$key" ]; then
+        keys+=("$line")
+      fi
+    done < "$file" 2>/dev/null
+  fi
+  keys+=("$key")
+  if [ "${#keys[@]}" -gt "$EVENT_PATH_CONFIRMED_MAX" ]; then
+    start=$(( ${#keys[@]} - EVENT_PATH_CONFIRMED_MAX ))
+  fi
+  printf '%s\n' "${keys[@]:$start}" > "$tmp" 2>/dev/null && mv -f "$tmp" "$file" 2>/dev/null
   rm -f "$tmp" 2>/dev/null || true
   return 0
 }

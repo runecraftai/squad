@@ -879,4 +879,81 @@ distinct=$(printf '%s\n' "$r_socket" "$r_pane" "$r_reader" "$r_capable" "$r_tuio
 [ "$distinct" = 5 ] || fail "each pre-reader refusal must record a distinct reason: socket='$r_socket' pane='$r_pane' reader='$r_reader' capable='$r_capable' tuios='$r_tuios'"
 pass "wait_transition: each pre-reader refusal names its own cause on stderr, so the record cannot collapse to a generic failure"
 
+# --- case 17: a confirmed key stays confirmed across a switch to another backend --
+
+reset_state
+record_live_sentry || fail "could not record a live sentry for the multi-key confirmation case"
+HERDR_OK=1
+PROBE_CALLS=0
+# shellcheck disable=SC2329 # Runtime overrides called by the isolated sentry.
+fm_backend_events_capable() { PROBE_CALLS=$((PROBE_CALLS + 1)); [ "$1" = tuios ] || [ "$HERDR_OK" = 1 ]; }
+# shellcheck disable=SC2329 # Runtime overrides called by the isolated sentry.
+fm_backend_wait_transition() { printf 'WT\n' >> "$TMP/wtcalls"; return 1; }
+EVENT_CAP_FAIL_MAX=1
+EVENT_CAP_RETRY_BASE_SECS=1
+EVENT_CAP_RETRY_MAX_SECS=1
+: > "$TMP/wtcalls"
+: > "$TMP/ev.err"
+fm_write_meta "$STATE_DIR/tk30.meta" "window=default:wG:pQ" "backend=herdr" "kind=strike"
+event_wait_or_sleep 2>> "$TMP/ev.err"
+rm -f "$STATE_DIR/tk30.meta"
+fm_write_meta "$STATE_DIR/tk31.meta" "window=owned:w1" "backend=tuios" "kind=strike"
+event_wait_or_sleep 2>> "$TMP/ev.err"
+rm -f "$STATE_DIR/tk31.meta"
+fm_write_meta "$STATE_DIR/tk30.meta" "window=default:wG:pQ" "backend=herdr" "kind=strike"
+HERDR_OK=0
+event_wait_or_sleep 2>> "$TMP/ev.err"
+[ -e "$EVENT_RECORD" ] || fail "a herdr key that passed earlier must still degrade visibly after a switch to tuios and back: probes=$PROBE_CALLS"
+fm_event_path_record_read "$STATE_DIR" || fail "the degradation record must be well-formed"
+[ "$EVENT_PATH_BACKEND" = herdr ] || fail "the degradation must name the herdr path, got '$EVENT_PATH_BACKEND'"
+case "$(run_guard)" in
+  *'DEGRADED'*) : ;;
+  *) fail "a confirmed herdr path degraded after a backend switch must show DEGRADED on the guard surface" ;;
+esac
+pass "event_wait_or_sleep: confirmation is a bounded set, so switching to another push backend and back keeps a confirmed key degrading visibly"
+
+# --- case 18: a failing capability probe records its own cause ---------------
+
+reset_state
+record_live_sentry || fail "could not record a live sentry for the probe-reason case"
+PROBE_SHIM="$TMP/probe-shim"
+mkdir -p "$PROBE_SHIM"
+printf '#!/usr/bin/env bash\nprintf "herdr daemon socket refused probe-diag-5a8\\n" >&2\nexit 1\n' > "$PROBE_SHIM/herdr"
+printf '#!/usr/bin/env bash\nprintf "tuios daemon socket refused probe-diag-7c2\\n" >&2\nexit 1\n' > "$PROBE_SHIM/tuios"
+printf '#!/usr/bin/env bash\nexit 0\n' > "$PROBE_SHIM/python3"
+chmod +x "$PROBE_SHIM/herdr" "$PROBE_SHIM/tuios" "$PROBE_SHIM/python3"
+fm_write_meta "$STATE_DIR/tk32.meta" "window=default:wG:pQ" "backend=herdr" "kind=strike"
+probe_reason_run() {  # <backend-key> <expected-token>
+  rm -f "$EVENT_RECORD"
+  PATH="$PROBE_SHIM:$PATH" SQUAD_TUIOS_BIN="$PROBE_SHIM/tuios" \
+    SQUAD_BACKEND_HERDR_EVENT_READER="$HERDR_READER_STUB" \
+    bash -c '
+      . "$1"
+      sleep() { :; }
+      _event_cap_key=$2
+      _event_cap_confirmed=1
+      _event_cap_ok=0
+      _event_cap_retry_at=0
+      EVENT_CAP_FAIL_MAX=1
+      EVENT_CAP_RETRY_BASE_SECS=1
+      EVENT_CAP_RETRY_MAX_SECS=1
+      event_wait_or_sleep
+    ' _ "$ROOT/bin/sq-sentry.sh" "$1" 2>>"$TMP/ev.err" || true
+  fm_event_path_record_read "$STATE_DIR" || fail "a failing $1 probe on a confirmed path must publish the record"
+  case "$EVENT_PATH_REASON" in
+    *"$2"*) : ;;
+    *) fail "the $1 probe's own cause must be the recorded reason: '$EVENT_PATH_REASON'" ;;
+  esac
+  case "$(run_guard)" in
+    *"$2"*) : ;;
+    *) fail "the $1 probe's own cause must reach the guard line: '$(run_guard)'" ;;
+  esac
+}
+: > "$TMP/ev.err"
+probe_reason_run herdr:default probe-diag-5a8
+rm -f "$STATE_DIR/tk32.meta"
+fm_write_meta "$STATE_DIR/tk33.meta" "window=owned:w1" "backend=tuios" "kind=strike"
+probe_reason_run tuios:owned probe-diag-7c2
+pass "capability probe: a failing herdr or tuios probe records its own first stderr line as the reason and on the guard line"
+
 echo "# sq-supervision-events.test.sh: all assertions passed"

@@ -1406,7 +1406,7 @@ event_cap_schedule_retry() {
 }
 
 event_wait_or_sleep() {
-  local w b session first_backend="" first_session="" rec rc now detail errfile
+  local w b session first_backend="" first_session="" rec rc now detail errfile probeerr
   local windows=()
   while IFS= read -r w; do
     b=$(window_backend "$w")
@@ -1448,7 +1448,7 @@ event_wait_or_sleep() {
     _event_cap_key="$first_backend:$first_session"
     _event_cap_ok=0
     _event_cap_confirmed=0
-    if [ "$(fm_event_path_confirmed_read "$STATE")" = "$_event_cap_key" ]; then
+    if fm_event_path_confirmed_has "$STATE" "$_event_cap_key"; then
       _event_cap_confirmed=1
     fi
     _event_cap_fails=0
@@ -1467,19 +1467,23 @@ event_wait_or_sleep() {
       sleep "$POLL"
       return
     fi
-    if fm_backend_events_capable "$first_backend" "$first_session"; then
+    probeerr="$STATE/.event-path-probe.err"
+    : >"$probeerr" 2>/dev/null || probeerr=/dev/null
+    if fm_backend_events_capable "$first_backend" "$first_session" 2>"$probeerr"; then
       _event_cap_ok=1
       _event_cap_confirmed=1
       _event_cap_fails=0
       fm_event_path_confirmed_write "$STATE" "$first_backend:$first_session"
     else
       # A failed probe on a confirmed path is a reader failure: it counts toward
-      # the threshold and degrades visibly past it. Every failed probe schedules
-      # the next attempt, so the path is never left without a retry.
+      # the threshold and degrades visibly past it, naming the probe's own first
+      # failing line. Every failed probe schedules the next attempt, so the path
+      # is never left without a retry.
       if [ "$_event_cap_confirmed" = 1 ]; then
         _event_cap_fails=$((_event_cap_fails + 1))
         if [ "$_event_cap_fails" -ge "$EVENT_CAP_FAIL_MAX" ]; then
-          event_path_degrade "$first_backend" "capability probe failed"
+          detail=$(fm_event_path_clean "$(grep -m1 '[^[:space:]]' "$probeerr" 2>/dev/null)")
+          event_path_degrade "$first_backend" "capability probe failed${detail:+: $detail}"
           sleep "$POLL"
           return
         fi
