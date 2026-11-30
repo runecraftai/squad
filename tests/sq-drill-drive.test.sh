@@ -29,6 +29,7 @@ if [ "${1:-}" = runs ]; then
   st=running
   [ -e "$RECOVERY_TEST/ended-ok" ] && st=completed
   [ -e "$RECOVERY_TEST/ended-bad" ] && st=failed
+  [ -e "$RECOVERY_TEST/ended-completed-failed" ] && st=completed
   printf '%s feature %s\n' "$st" "$RECOVERY_HEAD"
   exit 0
 fi
@@ -60,10 +61,12 @@ case "$2" in
     if [ -z "${4:-}" ]; then
       # Bare `axi status`: this branch's current run, the drive's wait read.
       st=running
+      oc=passed
       [ -e "$RECOVERY_TEST/ended-ok" ] && st=completed
-      [ -e "$RECOVERY_TEST/ended-bad" ] && st=failed
+      [ -e "$RECOVERY_TEST/ended-bad" ] && st=failed oc=failed
+      [ -e "$RECOVERY_TEST/ended-completed-failed" ] && st=completed oc=failed
       printf 'run:\n  id: run-1\n  status: %s\n  branch: feature\n  head: %s\n' "$st" "$RECOVERY_HEAD"
-      [ "$st" = running ] || printf 'outcome: %s\n' "$([ "$st" = completed ] && printf passed || printf failed)"
+      [ "$st" = running ] || printf 'outcome: %s\n' "$oc"
       exit 0
     fi
     printf 'run:\n  id: %s\n  status: failed\n  branch: %s\n' "$4" "${RUN_BRANCH:-feature}"
@@ -308,3 +311,15 @@ drive run --intent intent
 expect_code 1 "$(grep -c 'drill CI monitor ended' "$SQUAD_BASE/state/probe.status")" \
   'a failed wait is reported exactly once'
 pass 'a failed or expired wait is reported once with its reason'
+
+# --- a completed run whose outcome failed is not reported as a delivery ----------
+reset_case wait
+rm -f "$TMP/ended-ok" "$TMP/ended-bad" "$TMP/ended-completed-failed"
+drive run --intent intent
+: > "$TMP/ended-completed-failed"
+drive run --intent intent
+assert_grep 'failed: drill CI monitor ended: run run-1 completed/failed' "$SQUAD_BASE/state/probe.status" \
+  'a completed run with a failed outcome is reported as a failure'
+expect_code 0 "$(grep -c '^done: drill CI monitor ended' "$SQUAD_BASE/state/probe.status")" \
+  'a failed completed run is never reported as done'
+pass 'a completed run with a failed outcome is reported with its reason'

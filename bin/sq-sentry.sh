@@ -1111,7 +1111,7 @@ mark_signal_surfaced() {  # <seen-file> <sig> <signal-file>
 }
 
 scan_signals() {
-  local f sig sf task
+  local f sig sf task own
   for f in "$STATE"/*.status "$STATE"/*.turn-ended; do
     [ -e "$f" ] || continue
     sf="$STATE/.seen-$(basename "$f" | tr '.' '_')"
