@@ -45,6 +45,7 @@ reset_state() {
   _event_cap_confirmed=0
   _event_cap_fails=0
   _event_cap_degraded=0
+  _event_cap_degraded_fails=0
   _event_cap_since=0
   _event_cap_retry_at=0
   _event_cap_backoff=0
@@ -226,7 +227,7 @@ fm_backend_events_capable() { return 0; }
 fm_backend_wait_transition() { printf 'cannot connect to the tuios daemon socket\n' >&2; return 2; }
 : > "$TMP/ev.err"
 run_events "$TMP/ev.err" 3
-[ -e "$EVENT_RECORD" ] || fail "three consecutive reader failures must publish the durable degradation record"
+[ -e "$EVENT_RECORD" ] || fail "three consecutive event-path failures must publish the durable degradation record"
 grep -q '^status=degraded$' "$EVENT_RECORD" || fail "the record must mark the path degraded: $(cat "$EVENT_RECORD")"
 grep -q '^backend=herdr$' "$EVENT_RECORD" || fail "the record must name the disabled backend: $(cat "$EVENT_RECORD")"
 grep -q '^failures=3$' "$EVENT_RECORD" || fail "the record must carry the failure count: $(cat "$EVENT_RECORD")"
@@ -238,7 +239,7 @@ case "$guard_out" in
   *) fail "the guard surface must report the degraded event path: '$guard_out'" ;;
 esac
 case "$guard_out" in
-  *'3 consecutive reader failures'*) : ;;
+  *'3 consecutive event-path failures'*) : ;;
   *) fail "the guard line must name the failure count: '$guard_out'" ;;
 esac
 case "$guard_out" in
@@ -388,9 +389,18 @@ PROBE_OK=0
 run_events "$TMP/ev.err" 1
 grep -q '^failures=2$' "$EVENT_RECORD" || fail "a failed retry probe on a confirmed path must count toward the threshold: $(cat "$EVENT_RECORD")"
 grep -qF 'capability probe failed' "$EVENT_RECORD" || fail "the failed retry probe must record its reason: $(cat "$EVENT_RECORD")"
-case "$(run_guard)" in
+guard_out=$(run_guard)
+case "$guard_out" in
   *'DEGRADED'*) : ;;
   *) fail "a failed retry probe on a confirmed path must stay DEGRADED on the guard surface" ;;
+esac
+case "$guard_out" in
+  *'consecutive event-path failures (capability probe failed)'*) : ;;
+  *) fail "a probe-driven degradation must be worded as event-path failures with its reason: '$guard_out'" ;;
+esac
+case "$guard_out" in
+  *'reader failures'*) fail "a probe-driven degradation must not claim reader failures: '$guard_out'" ;;
+  *) : ;;
 esac
 calls_before=$PROBE_CALLS
 # shellcheck disable=SC2329 # Runtime overrides called by the isolated sentry.
@@ -401,6 +411,7 @@ event_wait_or_sleep 2>> "$TMP/ev.err"
 [ "$PROBE_CALLS" -gt "$calls_before" ] || fail "a degraded confirmed path must re-probe after the bounded backoff"
 [ ! -e "$EVENT_RECORD" ] || fail "a retry probe that passes again must clear the degradation record"
 grep -q 'RECOVERED' "$TMP/ev.err" || fail "a retry probe that passes again must report the recovery: $(cat "$TMP/ev.err")"
+grep -qF 'RECOVERED - herdr usable again after 1 consecutive failures' "$TMP/ev.err" || fail "the recovery must name the failure count that crossed the threshold, not a reset value: $(cat "$TMP/ev.err")"
 [ -s "$TMP/wtcalls" ] || fail "a recovered probe must let the reader wait again"
 pass "event_wait_or_sleep: a confirmed path's failing retry probe counts toward DEGRADED and its passing probe reports RECOVERED"
 
@@ -642,6 +653,7 @@ restart_sentry_memory() {
   _event_cap_confirmed=0
   _event_cap_fails=0
   _event_cap_degraded=0
+  _event_cap_degraded_fails=0
   _event_cap_since=0
   _event_cap_retry_at=0
   _event_cap_backoff=0
@@ -798,8 +810,11 @@ export SQUAD_BACKEND_TUIOS_ROOT="$TUIOS_ROOT_FIXTURE"
 fm_backend_events_capable() { return 0; }
 # shellcheck disable=SC2329 # Runtime overrides called by the isolated sentry.
 fm_backend_wait_transition() { shift; fm_backend_tuios_wait_transition "$@"; }
+# shellcheck disable=SC2034 # Read by the sourced sentry's event-wait splice.
 EVENT_CAP_FAIL_MAX=3
+# shellcheck disable=SC2034 # Read by the sourced sentry's event-wait splice.
 EVENT_CAP_RETRY_BASE_SECS=60
+# shellcheck disable=SC2034 # Read by the sourced sentry's event-wait splice.
 EVENT_CAP_RETRY_MAX_SECS=60
 : > "$TMP/ev.err"
 run_events "$TMP/ev.err" 3
@@ -823,12 +838,45 @@ reset_state
 record_live_sentry || fail "could not record a live sentry for the idle degraded case"
 fm_event_path_record_write "$STATE_DIR" herdr 3 "daemon socket refused" "$(date +%s)"
 case "$(run_guard)" in
-  *'supervision DEGRADED'*'3 consecutive reader failures'*) : ;;
+  *'supervision DEGRADED'*'3 consecutive event-path failures'*) : ;;
   *) fail "an idle unit with a live sentry owning a current degradation must still print the degraded line" ;;
 esac
 rm -rf "$STATE_DIR/.sentry.lock"
 guard_out=$(run_guard)
 [ -z "$guard_out" ] || fail "an idle unit with no live sentry must print nothing for a degraded record: '$guard_out'"
 pass "guard: an idle unit prints the degraded line only while a live sentry owns the current record"
+
+# --- case 16: every pre-reader refusal names its own cause on stderr ---------
+
+# shellcheck disable=SC2329 # Runtime overrides called by the isolated herdr wait.
+fm_backend_herdr_events_capable() { return 0; }
+# shellcheck disable=SC2329 # Runtime overrides called by the isolated herdr wait.
+fm_backend_herdr_socket_path() { printf '%s\n' "$TMP/herdr.sock"; }
+export SQUAD_BACKEND_EVENTS_CAPABILITY_CONFIRMED=1
+herdr_refusal() {  # <window> <reader-override>
+  { SQUAD_BACKEND_HERDR_EVENT_READER=$2 fm_backend_herdr_wait_transition herdr 1 "$STATE_DIR" "$1" >/dev/null; } 2>&1 || true
+}
+# shellcheck disable=SC2329 # Runtime overrides called by the isolated herdr wait.
+fm_backend_herdr_socket_path() { :; }
+r_socket=$(herdr_refusal default:pQ true)
+# shellcheck disable=SC2329 # Runtime overrides called by the isolated herdr wait.
+fm_backend_herdr_socket_path() { printf '%s\n' "$TMP/herdr.sock"; }
+r_pane=$(herdr_refusal default: true)
+r_reader=$(herdr_refusal default:pQ " ")
+unset SQUAD_BACKEND_EVENTS_CAPABILITY_CONFIRMED
+# shellcheck disable=SC2329 # Runtime overrides called by the isolated herdr wait.
+fm_backend_herdr_events_capable() { return 1; }
+r_capable=$(herdr_refusal default:pQ true)
+# shellcheck disable=SC2329 # Runtime overrides called by the isolated tuios wait.
+fm_backend_tuios_events_capable() { return 1; }
+r_tuios=$(fm_backend_tuios_wait_transition tuios 1 "$STATE_DIR" owned:w1 2>&1 >/dev/null || true)
+unset SQUAD_BACKEND_HERDR_EVENT_READER
+unset -f fm_backend_herdr_socket_path fm_backend_herdr_events_capable fm_backend_tuios_events_capable
+for r in "$r_socket" "$r_pane" "$r_reader" "$r_capable" "$r_tuios"; do
+  [ -n "$r" ] || fail "every pre-reader refusal must name its cause on stderr: socket='$r_socket' pane='$r_pane' reader='$r_reader' capable='$r_capable' tuios='$r_tuios'"
+done
+distinct=$(printf '%s\n' "$r_socket" "$r_pane" "$r_reader" "$r_capable" "$r_tuios" | sort -u | wc -l | tr -d '[:space:]')
+[ "$distinct" = 5 ] || fail "each pre-reader refusal must record a distinct reason: socket='$r_socket' pane='$r_pane' reader='$r_reader' capable='$r_capable' tuios='$r_tuios'"
+pass "wait_transition: each pre-reader refusal names its own cause on stderr, so the record cannot collapse to a generic failure"
 
 echo "# sq-supervision-events.test.sh: all assertions passed"

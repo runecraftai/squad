@@ -249,6 +249,7 @@ _event_cap_ok=0
 _event_cap_confirmed=0    # 1 once a capability probe passed for the current key
 _event_cap_fails=0
 _event_cap_degraded=0     # 1 once the degraded record is published
+_event_cap_degraded_fails=0  # consecutive failures that crossed the threshold for the open episode
 _event_cap_since=0        # epoch of the failure that crossed the threshold
 _event_cap_retry_at=0     # epoch when the next retry attempt is allowed
 _event_cap_backoff=0      # current retry backoff, seconds
@@ -1317,12 +1318,13 @@ event_path_degrade() {
     [ "$_event_cap_backoff" -le "$EVENT_CAP_RETRY_MAX_SECS" ] || _event_cap_backoff=$EVENT_CAP_RETRY_MAX_SECS
   else
     _event_cap_degraded=1
+    _event_cap_degraded_fails=$_event_cap_fails
     _event_cap_since=$now
     _event_cap_backoff=$EVENT_CAP_RETRY_BASE_SECS
   fi
   _event_cap_ok=0
   _event_cap_retry_at=$((now + _event_cap_backoff))
-  printf 'sentry: event path DEGRADED - %s disabled after %s consecutive reader failures (%s); still polling, retrying in %ss\n' \
+  printf 'sentry: event path DEGRADED - %s disabled after %s consecutive event-path failures (%s); still polling, retrying in %ss\n' \
     "$backend" "$_event_cap_fails" "$reason" "$_event_cap_backoff" >&2
   fm_event_path_record_write "$STATE" "$backend" "$_event_cap_fails" "$reason" "$_event_cap_since"
 }
@@ -1333,7 +1335,7 @@ event_path_recover() {
   local backend=$1
   if [ "$_event_cap_degraded" = 1 ]; then
     printf 'sentry: event path RECOVERED - %s usable again after %s consecutive failures\n' \
-      "$backend" "$_event_cap_fails" >&2
+      "$backend" "$_event_cap_degraded_fails" >&2
   fi
   event_path_clear
 }
@@ -1353,6 +1355,7 @@ event_path_close() {
 event_path_clear() {
   [ "$_event_cap_degraded" != 1 ] || fm_event_path_record_clear "$STATE"
   _event_cap_degraded=0
+  _event_cap_degraded_fails=0
   _event_cap_since=0
   _event_cap_retry_at=0
   _event_cap_backoff=0
@@ -1377,11 +1380,12 @@ event_path_restore() {
   _event_cap_confirmed=1
   _event_cap_degraded=1
   _event_cap_fails=$EVENT_PATH_FAILURES
+  _event_cap_degraded_fails=$EVENT_PATH_FAILURES
   _event_cap_since=$EVENT_PATH_SINCE
   _event_cap_reason=$EVENT_PATH_REASON
   _event_cap_backoff=$EVENT_CAP_RETRY_BASE_SECS
   _event_cap_retry_at=0
-  printf 'sentry: event path DEGRADED - %s carried over from the previous sentry after %s consecutive reader failures (%s); retrying now\n' \
+  printf 'sentry: event path DEGRADED - %s carried over from the previous sentry after %s consecutive event-path failures (%s); retrying now\n' \
     "$EVENT_PATH_BACKEND" "$EVENT_PATH_FAILURES" "$EVENT_PATH_REASON" >&2
   fm_event_path_record_write "$STATE" "$EVENT_PATH_BACKEND" "$EVENT_PATH_FAILURES" \
     "$EVENT_PATH_REASON" "$EVENT_PATH_SINCE"

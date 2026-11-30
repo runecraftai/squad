@@ -1249,6 +1249,13 @@ fm_backend_tuios_reader_reason() {  # <stderr-file>
   return 0
 }
 
+# fm_backend_tuios_unusable_reason <reason>: name why the event path cannot run
+# before the reader starts, as one line on this call's stderr, so the sentry
+# records the concrete cause instead of a generic failure.
+fm_backend_tuios_unusable_reason() {  # <reason>
+  printf '%s\n' "$1" >&2
+}
+
 # fm_backend_tuios_wait_transition: subscribe before reconciling, then treat each
 # event only as a prompt to re-read the exact task window. The per-prompt marker
 # makes reconnect/replay duplicates harmless; gaps and reader failures return 2
@@ -1256,19 +1263,19 @@ fm_backend_tuios_reader_reason() {  # <stderr-file>
 fm_backend_tuios_wait_transition() {  # <session> <timeout> <state_dir> <window...>
   local session=$1 timeout=$2 state=$3; shift 3
   local windows=("$@") w bin reader=() fifo_dir fifo reader_pid line event_window record hit rc=1 reader_rc=0
-  [ "${#windows[@]}" -gt 0 ] || return 2
+  [ "${#windows[@]}" -gt 0 ] || { fm_backend_tuios_unusable_reason "no tuios push window to subscribe"; return 2; }
   if [ "${SQUAD_BACKEND_EVENTS_CAPABILITY_CONFIRMED:-0}" != 1 ]; then
-    fm_backend_tuios_events_capable || return 2
+    fm_backend_tuios_events_capable || { fm_backend_tuios_unusable_reason "tuios event path is not capable: the daemon catalog lacks subscribe"; return 2; }
   fi
   bin=$(fm_backend_tuios_bin)
   reader=(python3 "$SQUAD_BACKEND_TUIOS_ROOT/bin/backends/tuios-eventwait.py" "$bin" "$session" "$timeout")
   for w in "${windows[@]}"; do reader+=("${w#*:}"); done
-  fifo_dir=$(mktemp -d "${TMPDIR:-/tmp}/sq-tuios-eventwait.XXXXXX") || return 2
+  fifo_dir=$(mktemp -d "${TMPDIR:-/tmp}/sq-tuios-eventwait.XXXXXX") || { fm_backend_tuios_unusable_reason "could not create the tuios reader workspace"; return 2; }
   fifo="$fifo_dir/events"
-  if ! mkfifo "$fifo" 2>/dev/null; then rm -rf "$fifo_dir"; return 2; fi
+  if ! mkfifo "$fifo" 2>/dev/null; then rm -rf "$fifo_dir"; fm_backend_tuios_unusable_reason "could not create the tuios reader fifo"; return 2; fi
   "${reader[@]}" > "$fifo" 2>"$fifo_dir/reader.err" &
   reader_pid=$!
-  if ! exec 9< "$fifo"; then kill "$reader_pid" 2>/dev/null || true; wait "$reader_pid" 2>/dev/null || true; rm -rf "$fifo_dir"; return 2; fi
+  if ! exec 9< "$fifo"; then kill "$reader_pid" 2>/dev/null || true; wait "$reader_pid" 2>/dev/null || true; rm -rf "$fifo_dir"; fm_backend_tuios_unusable_reason "could not open the tuios reader fifo"; return 2; fi
   if ! IFS= read -r -u 9 line || [ "$line" != "@subscribed" ]; then
     rc=2
   else

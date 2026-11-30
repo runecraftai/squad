@@ -3393,6 +3393,13 @@ fm_backend_herdr_reader_reason() {  # <stderr-file>
   return 0
 }
 
+# fm_backend_herdr_unusable_reason <reason>: name why the event path cannot run
+# before the reader starts, as one line on this call's stderr, so the sentry
+# records the concrete cause instead of a generic failure.
+fm_backend_herdr_unusable_reason() {  # <reason>
+  printf '%s\n' "$1" >&2
+}
+
 # fm_backend_herdr_wait_transition: the bounded event wait. Blocks up to
 # <timeout_secs> for one of <pane_window...> ("<session>:<pane_id>") to reach a
 # fresh `blocked` edge, then prints the normalized record and returns 0.
@@ -3405,13 +3412,13 @@ fm_backend_herdr_wait_transition() {  # <session> <timeout_secs> <state_dir> <pa
   local session=$1 timeout=$2 state=$3
   shift 3
   local windows=("$@")
-  [ "${#windows[@]}" -gt 0 ] || return 2
+  [ "${#windows[@]}" -gt 0 ] || { fm_backend_herdr_unusable_reason "no herdr push window to subscribe"; return 2; }
   if [ "${SQUAD_BACKEND_EVENTS_CAPABILITY_CONFIRMED:-0}" != 1 ]; then
-    fm_backend_herdr_events_capable "$session" || return 2
+    fm_backend_herdr_events_capable "$session" || { fm_backend_herdr_unusable_reason "herdr event path is not capable for session $session"; return 2; }
   fi
   local sock
   sock=$(fm_backend_herdr_socket_path "$session")
-  [ -n "$sock" ] || return 2
+  [ -n "$sock" ] || { fm_backend_herdr_unusable_reason "herdr control socket for session $session is unresolved"; return 2; }
 
   # Map each window to its herdr pane id (strip the leading "<session>:").
   local w pane_id
@@ -3423,7 +3430,7 @@ fm_backend_herdr_wait_transition() {  # <session> <timeout_secs> <state_dir> <pa
     fi
     pane_ids+=("$pane_id")
   done
-  [ "${#pane_ids[@]}" -gt 0 ] || return 2
+  [ "${#pane_ids[@]}" -gt 0 ] || { fm_backend_herdr_unusable_reason "no herdr pane id in the push window"; return 2; }
 
   # Start the raw-socket reader and wait for its subscription acknowledgement
   # before level reconciliation, so edges occurring during reconciliation are
@@ -3432,13 +3439,14 @@ fm_backend_herdr_wait_transition() {  # <session> <timeout_secs> <state_dir> <pa
   while IFS= read -r w; do
     reader+=("$w")
   done < <(fm_backend_herdr_event_reader_cmd)
-  [ "${#reader[@]}" -gt 0 ] || return 2
+  [ "${#reader[@]}" -gt 0 ] || { fm_backend_herdr_unusable_reason "herdr event reader command is empty"; return 2; }
 
   local fifo_dir fifo reader_pid line ws status agent raw record hit rc=1 reader_rc=0
-  fifo_dir=$(mktemp -d "${TMPDIR:-/tmp}/sq-herdr-eventwait.XXXXXX") || return 2
+  fifo_dir=$(mktemp -d "${TMPDIR:-/tmp}/sq-herdr-eventwait.XXXXXX") || { fm_backend_herdr_unusable_reason "could not create the herdr reader workspace"; return 2; }
   fifo="$fifo_dir/events"
   if ! mkfifo "$fifo" 2>/dev/null; then
     rm -rf "$fifo_dir" 2>/dev/null || true
+    fm_backend_herdr_unusable_reason "could not create the herdr reader fifo"
     return 2
   fi
   "${reader[@]}" "$sock" "$timeout" "${pane_ids[@]}" > "$fifo" 2>"$fifo_dir/reader.err" &
@@ -3447,6 +3455,7 @@ fm_backend_herdr_wait_transition() {  # <session> <timeout_secs> <state_dir> <pa
     kill "$reader_pid" 2>/dev/null || true
     wait "$reader_pid" 2>/dev/null || true
     rm -rf "$fifo_dir" 2>/dev/null || true
+    fm_backend_herdr_unusable_reason "could not open the herdr reader fifo"
     return 2
   fi
   if ! IFS= read -r -u 9 line || [ "$line" != "@subscribed" ]; then

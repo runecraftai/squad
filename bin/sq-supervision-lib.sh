@@ -99,7 +99,7 @@ fm_supervision_unhealthy() {
 # state, written by bin/sq-sentry.sh and read by the guard and health surfaces.
 #
 # state/.event-path-degraded holds one "key=value" line per field: status
-# (always "degraded"), backend, failures (consecutive reader failures that
+# (always "degraded"), backend, failures (consecutive event-path failures that
 # crossed the threshold), reason (one line, control characters stripped), since
 # (epoch of the failure that crossed it), and checked (epoch a live sentry last
 # confirmed the record). A record older than the grace window is not current:
@@ -210,11 +210,11 @@ fm_event_path_degraded_desc() {
   reason=$(fm_event_path_clean "${EVENT_PATH_REASON:-reason unrecorded}")
   if [ -n "$backend" ]; then
     # shellcheck disable=SC2034 # Read by callers (sq-guard.sh) after sourcing.
-    SQUAD_EVENT_PATH_DESC=$(printf 'the %s event path is disabled after %s consecutive reader failures (%s); polling only until it recovers' \
+    SQUAD_EVENT_PATH_DESC=$(printf 'the %s event path is disabled after %s consecutive event-path failures (%s); polling only until it recovers' \
       "$backend" "$EVENT_PATH_FAILURES" "$reason")
   else
     # shellcheck disable=SC2034 # Read by callers (sq-guard.sh) after sourcing.
-    SQUAD_EVENT_PATH_DESC=$(printf 'the event path is disabled after %s consecutive reader failures (%s); polling only until it recovers' \
+    SQUAD_EVENT_PATH_DESC=$(printf 'the event path is disabled after %s consecutive event-path failures (%s); polling only until it recovers' \
       "$EVENT_PATH_FAILURES" "$reason")
   fi
   return 0
