@@ -1061,76 +1061,8 @@ retire_terminal_agentless_signal() {  # <signal-file>
 # A signal whose task record is gone belongs to a torn-down task that nothing
 # supervises: it is dropped with its .seen-* marker here, so a late turn-end
 # touch cannot keep waking Squad for a task that no longer exists.
-#
-# The wake signature of a .turn-ended marker is its PAIRED status signature, the
-# position of the status log's last non-paused line while that line is
-# commander-relevant; otherwise the marker keeps its own size:mtime (see signal_wake_sig).
-#
-# Why: a .status file carries state - any append is news. A .turn-ended marker is
-# a wake NOTIFICATION whose only information is "a turn ended while the status log
-# read exactly this". Keying it on its own mtime makes every touch of one unchanged
-# status state a fresh wake, which is the 2026-11-26 storm: after a delivery was
-# already reported done, a worker looping in the drill CI monitor touched the
-# marker every 30-50s for hours and every touch woke Squad for a turn with nothing
-# to do. Keyed on the paired status signature, those touches describe one state and
-# produce one wake; a genuine state change (merge landing, PR closed, a failure)
-# still changes the signature and wakes once, promptly.
-status_turnend_key() {  # <status-file> -> "cr:<position>" of its last non-paused line when commander-relevant, or nothing
-  local f=$1 line i=0 pos=0 last=
-  [ -e "$f" ] || return 0
-  while IFS= read -r line || [ -n "$line" ]; do
-    case "$line" in *[![:space:]]*) ;; *) continue ;; esac
-    pos=$((pos + 1))
-    if ! status_is_paused "$line"; then
-      i=$pos
-      last=$line
-    fi
-  done < "$f"
-  if [ "$i" -gt 0 ] && status_is_commander_relevant "$last"; then
-    printf 'cr:%s' "$i"
-  fi
-  return 0
-}
-
-signal_wake_sig() {  # <signal-file>
-  local f=$1 base task cr
-  base=${f##*/}
-  case "$base" in
-    *.turn-ended)
-      task=${base%.turn-ended}
-      cr=$(status_turnend_key "$STATE/$task.status")
-      if [ -n "$cr" ]; then printf '%s' "$cr"; else stat_sig "$f"; fi
-      ;;
-    *) stat_sig "$f" ;;
-  esac
-}
-
-# Pending entries carry "<own-sig>|<wake-sig>": the file's own size:mtime at scan
-# time (the touch identity) and its wake signature (the paired status signature
-# for a .turn-ended marker). An absorbed entry advances only its own marker, so a
-# later touch is classified again exactly as before. A surfaced entry advances its
-# wake signature, and a surfaced commander-relevant .status write also settles the
-# turn-end marker of the same status state: the harness turn-end hook lands right
-# after it, and that trailing touch is the same state, never a second wake.
-mark_signal_absorbed() {  # <seen-file> <sig> <signal-file>
-  printf '%s' "${2%%|*}" > "$1"
-}
-
-mark_signal_surfaced() {  # <seen-file> <sig> <signal-file>
-  local cr
-  printf '%s' "${2#*|}" > "$1"
-  case "${3##*/}" in
-    *.status)
-      cr=$(status_turnend_key "$3")
-      if [ -n "$cr" ]; then
-        printf '%s' "$cr" > "$STATE/.seen-$(basename "${3%.status}.turn-ended" | tr '.' '_')"
-      fi
-      ;;
-  esac
-}
-
 scan_signals() {
-  local f sig sf task own
+  local f sig sf task
   for f in "$STATE"/*.status "$STATE"/*.turn-ended; do
     [ -e "$f" ] || continue
     sf="$STATE/.seen-$(basename "$f" | tr '.' '_')"
@@ -1138,17 +1070,14 @@ scan_signals() {
       rm -f "$sf"
       continue
     fi
-    sig=$(signal_wake_sig "$f") || continue
-    own=$(stat_sig "$f") || continue
-    case "$(cat "$sf" 2>/dev/null)" in
-      "$own"|"$sig") continue ;;
-    esac
+    sig=$(stat_sig "$f") || continue
+    [ "$sig" = "$(cat "$sf" 2>/dev/null)" ] && continue
     task=$(basename "$f"); task=${task%.*}
     if grep -q '^orca_host_workspace_id=' "$STATE/$task.meta" 2>/dev/null; then
       "$SCRIPT_DIR/sq-orca-tab.sh" "$task" sync >&2 || triage_log "Orca tab update deferred for $task"
     fi
     retire_terminal_agentless_signal "$f" && continue
-    printf '%s\t%s|%s\t%s\n' "$sf" "$own" "$sig" "$f"
+    printf '%s\t%s\t%s\n' "$sf" "$sig" "$f"
   done
   return 0
 }
@@ -1646,7 +1575,7 @@ EOF
       [ -n "$compaction_reason" ] && signal_compaction_mark_notified $files
       while IFS=$(printf '\t') read -r sf sig f; do
         [ -n "$sf" ] || continue
-        mark_signal_surfaced "$sf" "$sig" "$f"
+        printf '%s' "$sig" > "$sf"
         mark_surfaced "$f"
       done <<EOF
 $pending
@@ -1655,7 +1584,7 @@ EOF
     else
       while IFS=$(printf '\t') read -r sf sig f; do
         [ -n "$sf" ] || continue
-        mark_signal_absorbed "$sf" "$sig" "$f"
+        printf '%s' "$sig" > "$sf"
       done <<EOF
 $pending
 EOF

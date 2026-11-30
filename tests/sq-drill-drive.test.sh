@@ -9,6 +9,7 @@ TMP=$(fm_test_tmproot sq-drill-drive)
 mkdir -p "$TMP/bin" "$TMP/base/state" "$TMP/repo"
 export SQUAD_BASE="$TMP/base" RECOVERY_TEST="$TMP"
 export PATH="$TMP/bin:$PATH"
+export SQUAD_DRILL_WAIT_POLL_SECS=0 SQUAD_DRILL_WAIT_MAX_SECS=0
 git -C "$TMP/repo" init -q -b main
 git -C "$TMP/repo" -c user.name=Test -c user.email=test@example.org commit -qm seed --allow-empty
 git -C "$TMP/repo" checkout -qb feature
@@ -32,7 +33,9 @@ if [ "${1:-}" = runs ]; then
   [ -e "$RECOVERY_TEST/ended-completed-failed" ] && st=completed
   [ -e "$RECOVERY_TEST/ended-completed-empty" ] && st=completed
   [ -e "$RECOVERY_TEST/ended-completed-skipped" ] && st=completed
-  printf '%s feature %s\n' "$st" "$RECOVERY_HEAD"
+  sha=$RECOVERY_HEAD
+  if [ -e "$RECOVERY_TEST/ended-unverified" ]; then st=completed sha=deadbeef; fi
+  printf '%s feature %s\n' "$st" "$sha"
   exit 0
 fi
 case "$2" in
@@ -61,7 +64,13 @@ case "$2" in
     exit 1 ;;
   status)
     if [ -z "${4:-}" ]; then
-      # Bare `axi status`: this branch's current run, the drive's wait read.
+      # Bare `axi status`: this branch's current run, the drive's wait read. Each
+      # read counts as one poll; ENDS_AT_POLL / GATE_AT_POLL trigger the end or a
+      # parked gate from inside a held wait.
+      polls=$(cat "$RECOVERY_TEST/polls" 2>/dev/null || echo 0)
+      polls=$((polls + 1))
+      printf '%s\n' "$polls" > "$RECOVERY_TEST/polls"
+      if [ -n "${ENDS_AT_POLL:-}" ] && [ "$polls" -ge "$ENDS_AT_POLL" ]; then : > "$RECOVERY_TEST/ended-ok"; fi
       st=running
       oc=passed
       [ -e "$RECOVERY_TEST/ended-ok" ] && st=completed
@@ -69,8 +78,12 @@ case "$2" in
       [ -e "$RECOVERY_TEST/ended-completed-failed" ] && st=completed oc=failed
       [ -e "$RECOVERY_TEST/ended-completed-empty" ] && st=completed oc=
       [ -e "$RECOVERY_TEST/ended-completed-skipped" ] && st=completed oc=skipped
+      [ -e "$RECOVERY_TEST/ended-unverified" ] && st=completed oc=failed
       printf 'run:\n  id: run-1\n  status: %s\n  branch: feature\n  head: %s\n' "$st" "$RECOVERY_HEAD"
       [ "$st" = running ] || [ -z "$oc" ] || printf 'outcome: %s\n' "$oc"
+      if [ -n "${GATE_AT_POLL:-}" ] && [ "$polls" -ge "$GATE_AT_POLL" ]; then
+        printf 'gate:\n  step: review\n  action: ask-user\n'
+      fi
       exit 0
     fi
     printf 'run:\n  id: %s\n  status: failed\n  branch: %s\n' "$4" "${RUN_BRANCH:-feature}"
@@ -94,8 +107,8 @@ chmod +x "$TMP/bin/drill"
 cd "$TMP/repo"
 reset_case() {
   : > "$TMP/count"; : > "$TMP/calls"
-  rm -f "$SQUAD_BASE/state/probe.status"
-  unset OUTCOME CUSTODY NEXT RUN_BRANCH
+  rm -f "$SQUAD_BASE/state/probe.status" "$TMP/polls" "$TMP"/ended-*
+  unset OUTCOME CUSTODY NEXT RUN_BRANCH ENDS_AT_POLL GATE_AT_POLL
   export MODE=$1
 }
 drive() {
@@ -340,12 +353,68 @@ expect_code 0 "$(grep -c '^done: drill CI monitor ended' "$SQUAD_BASE/state/prob
   'a completed run with no outcome is never reported as done'
 pass 'a completed run without a passed outcome is reported as a failure'
 
-# --- an unrecognised terminal outcome is not presumed to be a failure -----------
+# --- an unrecognised terminal outcome is reported as a failure, never silence ----
 reset_case wait
 rm -f "$TMP/ended-ok" "$TMP/ended-bad" "$TMP/ended-completed-failed" "$TMP/ended-completed-empty" "$TMP/ended-completed-skipped"
 drive run --intent intent
 : > "$TMP/ended-completed-skipped"
 drive run --intent intent
-expect_code 0 "$(grep -c 'drill CI monitor ended' "$SQUAD_BASE/state/probe.status")" \
-  'an unrecognised outcome writes no end line'
-pass 'an unrecognised terminal outcome writes no end line'
+assert_grep 'failed: drill CI monitor ended: run run-1 completed/skipped' "$SQUAD_BASE/state/probe.status" \
+  'an unrecognised terminal outcome is reported with its reason'
+expect_code 0 "$(grep -c '^done: drill CI monitor ended' "$SQUAD_BASE/state/probe.status")" \
+  'an unrecognised terminal outcome is never reported as done'
+pass 'an unrecognised terminal outcome is reported as a failure with its reason'
+
+# --- a terminal run whose lifecycle cannot be verified is reported, not silent ---
+reset_case wait
+rm -f "$TMP/ended-ok" "$TMP/ended-bad"
+drive run --intent intent
+: > "$TMP/ended-unverified"
+drive run --intent intent
+assert_grep 'failed: drill CI monitor ended: run run-1 completed/failed (run lifecycle unverified)' \
+  "$SQUAD_BASE/state/probe.status" 'an unverified terminal lifecycle is reported with its reason'
+expect_code 1 "$(grep -c 'drill CI monitor ended' "$SQUAD_BASE/state/probe.status")" \
+  'an unverified terminal lifecycle is reported exactly once'
+pass 'an unverified terminal lifecycle is reported as a failure once'
+
+# --- the hold keeps one declared wait inside one invocation ---------------------
+# Hold window elapses over several internal polls: one declaration, one return,
+# and no line appended by the polls themselves.
+reset_case wait
+rm -f "$TMP/ended-ok" "$TMP/ended-bad"
+export SQUAD_DRILL_WAIT_MAX_SECS=1
+drive run --intent intent
+export SQUAD_DRILL_WAIT_MAX_SECS=0
+expect_code 0 "$RC" 'an elapsed hold window is a normal return'
+expect_code 1 "$(grep -c 'axi run' "$TMP/calls")" 'the held wait makes one drill run call'
+expect_code 1 "$(wc -l < "$SQUAD_BASE/state/probe.status" | tr -d ' ')" 'the held wait appends only its declaration'
+assert_grep 'paused: awaiting external merge or close of the drill CI monitor (run run-1)' \
+  "$SQUAD_BASE/state/probe.status" 'the held wait is declared'
+[ "$(cat "$TMP/polls")" -gt 1 ] || fail 'the hold polls the run several times inside one invocation'
+pass 'a held wait polls several times, declares once, and returns once when its window elapses'
+
+# A merge that lands during the hold ends it: exactly one closing line.
+reset_case wait
+rm -f "$TMP/ended-ok" "$TMP/ended-bad"
+export ENDS_AT_POLL=3 SQUAD_DRILL_WAIT_MAX_SECS=30
+drive run --intent intent
+expect_code 0 "$RC" 'a merged wait returns normally'
+expect_code 1 "$(grep -c 'axi run' "$TMP/calls")" 'the merge ends the hold without a second run call'
+expect_code 2 "$(wc -l < "$SQUAD_BASE/state/probe.status" | tr -d ' ')" 'one declaration and one closing line only'
+assert_grep 'done: drill CI monitor ended: run run-1 merged or closed' "$SQUAD_BASE/state/probe.status" \
+  'the merge that lands during the hold is reported'
+export SQUAD_DRILL_WAIT_MAX_SECS=0
+pass 'a merge during the hold appends exactly one done line and returns'
+
+# A gate parked during the hold ends it: exactly one resolved line, the gate is not held.
+reset_case wait
+rm -f "$TMP/ended-ok" "$TMP/ended-bad"
+export GATE_AT_POLL=3 SQUAD_DRILL_WAIT_MAX_SECS=30
+drive run --intent intent
+expect_code 0 "$RC" 'a gate that parks during the hold returns to the worker'
+expect_code 2 "$(wc -l < "$SQUAD_BASE/state/probe.status" | tr -d ' ')" 'one declaration and one resolved line only'
+assert_grep 'resolved: drill CI monitor parked at gate review (run run-1); answer the gate' \
+  "$SQUAD_BASE/state/probe.status" 'the parked gate is named once'
+expect_code 0 "$(grep -c '^done: ' "$SQUAD_BASE/state/probe.status")" 'a parked gate is never reported as done'
+export SQUAD_DRILL_WAIT_MAX_SECS=0
+pass 'a gate during the hold appends exactly one resolved line and returns'

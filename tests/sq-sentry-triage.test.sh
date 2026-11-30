@@ -90,6 +90,13 @@ seen_sig() {
   if [ "$(uname)" = Darwin ]; then stat -f '%z:%Fm' "$1" 2>/dev/null; else stat -c '%s:%Y' "$1" 2>/dev/null; fi
 }
 
+# Prime <file>'s .seen-* suppressor to its CURRENT signature, so the per-poll
+# no-verb signal scan (which watches every *.turn-ended for a size:mtime change)
+# treats a just-created or just-backdated turn-ended marker as already seen.
+# Busy-expiry fixtures create/backdate turn-ended directly (there is no real
+# harness touching it), so without this the marker's own first sighting would
+# fire an unrelated "signal:" wake and mask the static-busy assertion under
+# test. Call again after any further touch/set_mtime on the same file.
 # Wraps the case's fake tmux so `capture-pane -S -N` returns only the last N lines
 # of the fixture, as a real pane's bottom-anchored capture does. Without this the
 # fake returns the whole fixture and a tall pane's above-tail content is invisible.
@@ -112,36 +119,10 @@ SH
   chmod +x "$fakebin/tmux"
 }
 
-# Prime <file>'s .seen-* suppressor so the per-poll signal scan treats a
-# just-created or just-backdated turn-ended marker as already seen. A .turn-ended
-# marker is a wake NOTIFICATION keyed on its PAIRED status signature
-# (bin/sq-sentry.sh's signal_wake_sig) while the status log's last non-paused line is
-# commander-relevant, and otherwise on its own size:mtime; that is the value its
-# marker must hold. Busy-expiry fixtures create/backdate turn-ended
-# directly (there is no real harness touching it), so without this the marker's own
-# first sighting would fire an unrelated "signal:" wake and mask the static-busy
-# assertion under test. Call again after any further touch/set_mtime on the same
-# file or after any append to the paired status log.
 prime_turnend_seen() {  # <file>
-  local f=$1 dir task status sig='' pos=0 line
-  dir=$(dirname "$f")
-  task=$(basename "$f"); task=${task%.turn-ended}
-  status="$dir/$task.status"
-  if [ -e "$status" ]; then
-    while IFS= read -r line || [ -n "$line" ]; do
-      case "$line" in
-        *[![:space:]]*)
-          pos=$((pos + 1))
-          if status_is_paused "$line"; then :
-          elif status_is_commander_relevant "$line"; then sig="cr:$pos"
-          else sig=''
-          fi
-          ;;
-      esac
-    done < "$status"
-  fi
-  [ -n "$sig" ] || sig=$(seen_sig "$f")
-  printf '%s' "$sig" > "$dir/.seen-$(basename "$f" | tr '.' '_')"
+  local f=$1 base
+  base=$(basename "$f" | tr '.' '_')
+  printf '%s' "$(seen_sig "$f")" > "$(dirname "$f")/.seen-$base"
 }
 
 record_pi_busy() {  # <state-dir> <id>
@@ -718,276 +699,6 @@ test_turn_ended_not_working_surfaced() {
   SQUAD_STATE_OVERRIDE="$state" "$DRAIN" > "$drain_out" 2>/dev/null || fail "drain after the surfaced turn-end failed"
   grep "$(printf '\tsignal\t')" "$drain_out" | grep -F "$state/task.turn-ended" >/dev/null || fail "surfaced turn-end was not queued"
   pass "a bare turn-end whose crew is not provably working is surfaced (the swallowed-finish fix)"
-}
-
-# --- repeated turn-end touches of one unchanged status state wake ONCE ---------
-# The 2026-11-26 storm: after a delivery was already reported done, a worker looping
-# in the drill CI monitor touched state/<id>.turn-ended every 30-50s for hours, and
-# every touch woke Squad for a turn with nothing to do. A .turn-ended marker is a
-# wake NOTIFICATION, not state: it is keyed on its PAIRED status signature, so one
-# unchanged status state is one wake no matter how many touches land, while a real
-# status change still wakes once, promptly.
-
-test_turn_ended_one_wake_per_status_state() {
-  local dir state fakebin out pid
-  dir=$(make_case turn-ended-pairing); state="$dir/state"; fakebin="$dir/fakebin"; out="$dir/watch.out"
-  printf 'id=task\n' > "$state/task.meta"
-  printf 'done: PR https://x/y/pull/1 checks green\n' > "$state/task.status"
-  # The delivery is finished and its pipeline is over: nothing is provably working.
-  export SQUAD_FAKE_CREW_STATE='state: done · source: run-step · released'
-  # First touch of a reported state surfaces - the swallowed-finish guard is intact.
-  : > "$state/task.turn-ended"
-  watch_bg "$state" "$fakebin" "$out"
-  pid=$!
-  wait_for_exit "$pid" 40 || fail 'sentry did not surface the first turn-end of an unreported state'
-  grep -F "$state/task.turn-ended" "$out" >/dev/null || fail 'first turn-end did not surface'
-  # Every later touch of the SAME status state is absorbed, however much its own
-  # mtime moves: that mtime is not what a turn-end notification means.
-  local i
-  for i in 1 2 3; do
-    : > "$state/task.turn-ended"
-    set_mtime "$(( $(date +%s) + i * 40 ))" "$state/task.turn-ended"
-    : > "$out"
-    watch_bg "$state" "$fakebin" "$out"
-    pid=$!
-    if wait_for_exit "$pid" 25; then
-      fail "touch $i of an unchanged status state woke Squad again: $(cat "$out")"
-    fi
-    [ ! -s "$out" ] || fail "touch $i of an unchanged status state printed a wake: $(cat "$out")"
-  done
-  # A genuine state change during the wait still wakes exactly once.
-  printf 'done: PR https://x/y/pull/1 merged\n' >> "$state/task.status"
-  : > "$state/task.turn-ended"
-  : > "$out"
-  watch_bg "$state" "$fakebin" "$out"
-  pid=$!
-  wait_for_exit "$pid" 40 || fail "a changed status state did not wake Squad: $(cat "$out")"
-  grep -F "signal: $state/task.status" "$out" >/dev/null \
-    || fail 'the changed status state surfaced without naming the status log'
-  # ... and the touch that follows it is once again the same state, so it is absorbed.
-  : > "$state/task.turn-ended"
-  : > "$out"
-  watch_bg "$state" "$fakebin" "$out"
-  pid=$!
-  if wait_for_exit "$pid" 25; then
-    fail "the touch after a surfaced change woke Squad a second time: $(cat "$out")"
-  fi
-  pass 'a repeated turn-end for one unchanged status state wakes once, and a real change wakes again'
-}
-
-# --- a turn-end absorbed as working still surfaces once it stops working --------
-# The status pairing must not weaken the swallowed-finish guard: a worker that wrote
-# "working:" (absorbed while its pipeline runs) and then ends its turn with no new
-# status, now no longer provably working, must wake Squad once, and each later stop
-# with a non-commander-relevant status still wakes Squad, as it did before the pairing.
-
-test_turn_ended_working_then_stopped_surfaces_once() {
-  local dir state fakebin out pid
-  dir=$(make_case turn-ended-working-stopped); state="$dir/state"; fakebin="$dir/fakebin"; out="$dir/watch.out"
-  printf 'id=task\n' > "$state/task.meta"
-  printf 'working: compiling step 2\n' > "$state/task.status"
-  : > "$state/task.turn-ended"
-  export SQUAD_FAKE_CREW_STATE='state: working · source: run-step · validating (running)'
-  watch_bg "$state" "$fakebin" "$out"
-  pid=$!
-  if ! wait_live "$pid" 30; then
-    reap "$pid"; fail "a turn-end of a provably working crew was surfaced: $(cat "$out")"
-  fi
-  reap "$pid"
-  [ ! -s "$out" ] || fail "provably-working turn-end printed a wake reason: $(cat "$out")"
-  export SQUAD_FAKE_CREW_STATE='state: unknown · source: none · no current-state source available'
-  : > "$state/task.turn-ended"
-  set_mtime "$(( $(date +%s) + 40 ))" "$state/task.turn-ended"
-  : > "$out"
-  watch_bg "$state" "$fakebin" "$out"
-  pid=$!
-  wait_for_exit "$pid" 40 || { reap "$pid"; fail "a turn-end that stopped working after an absorbed working: did not surface"; }
-  grep -F "signal: $state/task.turn-ended" "$out" >/dev/null \
-    || fail "surfaced turn-end did not name the turn-end signal: $(cat "$out")"
-  : > "$state/task.turn-ended"
-  set_mtime "$(( $(date +%s) + 80 ))" "$state/task.turn-ended"
-  : > "$out"
-  watch_bg "$state" "$fakebin" "$out"
-  pid=$!
-  wait_for_exit "$pid" 40 || { reap "$pid"; fail "a further turn-end under a non-commander-relevant status did not surface, as before the pairing: $(cat "$out")"; }
-  pass "a turn-end absorbed as working surfaces when the crew stops working, and each later stop surfaces too"
-}
-
-# --- a turn-end is paired only while its status is commander-relevant ------------
-# The pairing is the storm fix for a finished delivery (a done: line). Any other
-# status must keep the swallowed-finish guard exactly as strong as before: a surfaced
-# non-commander-relevant status write must not settle the turn-end's marker, so a
-# later turn-end that stops without a new status still surfaces.
-
-test_turn_ended_after_surfaced_working_status_surfaces() {
-  local dir state fakebin out pid
-  dir=$(make_case turn-ended-surfaced-working); state="$dir/state"; fakebin="$dir/fakebin"; out="$dir/watch.out"
-  printf 'id=task\n' > "$state/task.meta"
-  # The crew is not provably working, so the working: note itself is the wake.
-  export SQUAD_FAKE_CREW_STATE='state: unknown · source: none · no current-state source available'
-  printf 'working: compiling step 2\n' > "$state/task.status"
-  : > "$state/task.turn-ended"
-  watch_bg "$state" "$fakebin" "$out"
-  pid=$!
-  wait_for_exit "$pid" 40 || { reap "$pid"; fail "a surfaced working: status did not wake Squad"; }
-  grep -F "$state/task.status" "$out" >/dev/null || fail "surfaced working: status was not named: $(cat "$out")"
-  : > "$state/task.turn-ended"
-  set_mtime "$(( $(date +%s) + 40 ))" "$state/task.turn-ended"
-  : > "$out"
-  watch_bg "$state" "$fakebin" "$out"
-  pid=$!
-  wait_for_exit "$pid" 40 || { reap "$pid"; fail "a turn-end that stopped with no new status after a surfaced working: was swallowed"; }
-  grep -F "signal: $state/task.turn-ended" "$out" >/dev/null \
-    || fail "the swallowed-finish turn-end did not name the turn-end signal: $(cat "$out")"
-  pass "a surfaced non-commander-relevant status does not swallow a later stopped turn-end"
-}
-
-test_turn_ended_without_status_surfaces_each_touch() {
-  local dir state fakebin out pid
-  dir=$(make_case turn-ended-no-status); state="$dir/state"; fakebin="$dir/fakebin"; out="$dir/watch.out"
-  printf 'id=task\n' > "$state/task.meta"
-  export SQUAD_FAKE_CREW_STATE='state: unknown · source: none · no current-state source available'
-  : > "$state/task.turn-ended"
-  watch_bg "$state" "$fakebin" "$out"
-  pid=$!
-  wait_for_exit "$pid" 40 || { reap "$pid"; fail "the first status-less turn-end did not surface"; }
-  local i
-  for i in 1 2; do
-    : > "$state/task.turn-ended"
-    set_mtime "$(( $(date +%s) + i * 40 ))" "$state/task.turn-ended"
-    : > "$out"
-    watch_bg "$state" "$fakebin" "$out"
-    pid=$!
-    wait_for_exit "$pid" 40 || { reap "$pid"; fail "status-less turn-end touch $i was swallowed: $(cat "$out")"; }
-    grep -F "signal: $state/task.turn-ended" "$out" >/dev/null \
-      || fail "status-less turn-end touch $i did not name the turn-end signal: $(cat "$out")"
-  done
-  pass "each status-less turn-end touch of a stopped crew surfaces"
-}
-
-# --- the drive's declared wait over a settled delivery stays quiet --------------
-# The storm's exact sequence: a done: line is surfaced, then the drive appends its
-# paused: declaration over that settled line while the drill CI monitor is still
-# active, and the operator's turn-end is touched on every poll. The declaration is a
-# trailing non-commander-relevant line, so it must not re-arm the turn-end.
-
-# Sets DW_DIR to a case whose finished delivery surfaced once and whose drive
-# declaration is appended. Returns 1 if the finished delivery itself did not surface.
-declared_wait_after_done() {  # <case-name>
-  local pid
-  DW_DIR=$(make_case "$1")
-  DW_STATE="$DW_DIR/state"; DW_FAKEBIN="$DW_DIR/fakebin"; DW_OUT="$DW_DIR/watch.out"
-  printf 'id=task\n' > "$DW_STATE/task.meta"
-  printf 'done: PR https://x/y/pull/1 checks green\n' > "$DW_STATE/task.status"
-  export SQUAD_FAKE_CREW_STATE='state: done · source: run-step · released'
-  : > "$DW_STATE/task.turn-ended"
-  watch_bg "$DW_STATE" "$DW_FAKEBIN" "$DW_OUT"
-  pid=$!
-  wait_for_exit "$pid" 40 || return 1
-  printf 'paused: awaiting external merge or close of the drill CI monitor (run r1)\n' >> "$DW_STATE/task.status"
-  : > "$DW_OUT"
-  watch_bg "$DW_STATE" "$DW_FAKEBIN" "$DW_OUT"
-  pid=$!
-  wait_for_exit "$pid" 25 || true
-}
-
-test_turn_ended_declared_wait_after_done_stays_quiet() {
-  local i pid
-  declared_wait_after_done turn-ended-declared-wait || fail 'sentry did not surface the finished delivery'
-  for i in 1 2 3; do
-    : > "$DW_STATE/task.turn-ended"
-    set_mtime "$(( $(date +%s) + i * 40 ))" "$DW_STATE/task.turn-ended"
-    : > "$DW_OUT"
-    watch_bg "$DW_STATE" "$DW_FAKEBIN" "$DW_OUT"
-    pid=$!
-    if wait_for_exit "$pid" 25; then
-      fail "turn-end touch $i of the declared wait woke Squad: $(cat "$DW_OUT")"
-    fi
-  done
-  pass 'a drive declaration over a settled done: line does not re-arm the turn-end touches'
-}
-
-test_turn_ended_new_commander_line_after_declared_wait_wakes_once() {
-  local pid
-  declared_wait_after_done turn-ended-declared-change || fail 'sentry did not surface the finished delivery'
-  printf 'done: PR https://x/y/pull/1 merged\n' >> "$DW_STATE/task.status"
-  : > "$DW_STATE/task.turn-ended"
-  : > "$DW_OUT"
-  watch_bg "$DW_STATE" "$DW_FAKEBIN" "$DW_OUT"
-  pid=$!
-  wait_for_exit "$pid" 40 || fail "a new commander-relevant line after the declared wait did not wake Squad: $(cat "$DW_OUT")"
-  grep -F "signal: $DW_STATE/task.status" "$DW_OUT" >/dev/null \
-    || fail "the new commander-relevant line surfaced without naming the status log: $(cat "$DW_OUT")"
-  : > "$DW_STATE/task.turn-ended"
-  : > "$DW_OUT"
-  watch_bg "$DW_STATE" "$DW_FAKEBIN" "$DW_OUT"
-  pid=$!
-  if wait_for_exit "$pid" 25; then
-    fail "the turn-end touch after the surfaced change woke Squad a second time: $(cat "$DW_OUT")"
-  fi
-  pass 'a new commander-relevant line after a declared wait wakes exactly once'
-}
-
-# --- a status log with no commander-relevant line surfaces every turn-end touch ---
-# A status log whose lines are all non-commander-relevant (working:) has no settled
-# state to pair with, so each turn-end touch is its own news, as before the pairing.
-
-test_turn_ended_non_commander_status_each_touch_surfaces() {
-  local dir state fakebin out pid i
-  dir=$(make_case turn-ended-working-each-touch); state="$dir/state"; fakebin="$dir/fakebin"; out="$dir/watch.out"
-  printf 'id=task\n' > "$state/task.meta"
-  printf 'working: compiling step 2\n' > "$state/task.status"
-  printf '%s' "$(seen_sig "$state/task.status")" > "$state/.seen-task_status"
-  export SQUAD_FAKE_CREW_STATE='state: unknown · source: none · no current-state source available'
-  for i in 1 2 3; do
-    : > "$state/task.turn-ended"
-    set_mtime "$(( $(date +%s) + i * 40 ))" "$state/task.turn-ended"
-    : > "$out"
-    watch_bg "$state" "$fakebin" "$out"
-    pid=$!
-    wait_for_exit "$pid" 40 || fail "turn-end touch $i under a non-commander-relevant status was swallowed"
-    grep -F "signal: $state/task.turn-ended" "$out" >/dev/null \
-      || fail "turn-end touch $i did not name the turn-end signal: $(cat "$out")"
-  done
-  pass 'each turn-end touch under a non-commander-relevant status surfaces'
-}
-
-# --- a worker that resumes after a finished delivery is not swallowed -----------
-# The delivery surfaced as done:, then the worker wrote working: (absorbed while it is
-# provably working) and ended its turn once it stopped. A non-commander-relevant last
-# line never settles the turn-end, so that stop is news and must surface once.
-
-test_turn_ended_working_after_done_then_stopped_surfaces_once() {
-  local dir state fakebin out pid
-  dir=$(make_case turn-ended-done-then-working); state="$dir/state"; fakebin="$dir/fakebin"; out="$dir/watch.out"
-  printf 'id=task\n' > "$state/task.meta"
-  printf 'done: PR https://x/y/pull/1 checks green\n' > "$state/task.status"
-  export SQUAD_FAKE_CREW_STATE='state: done · source: run-step · released'
-  : > "$state/task.turn-ended"
-  watch_bg "$state" "$fakebin" "$out"
-  pid=$!
-  wait_for_exit "$pid" 40 || fail 'sentry did not surface the finished delivery'
-  printf 'working: fixing review\n' >> "$state/task.status"
-  export SQUAD_FAKE_CREW_STATE='state: working · source: run-step · validating (running)'
-  : > "$state/task.turn-ended"
-  set_mtime "$(( $(date +%s) + 40 ))" "$state/task.turn-ended"
-  : > "$out"
-  watch_bg "$state" "$fakebin" "$out"
-  pid=$!
-  if ! wait_live "$pid" 30; then
-    reap "$pid"; fail "a turn-end of a provably working crew after done: was surfaced: $(cat "$out")"
-  fi
-  reap "$pid"
-  export SQUAD_FAKE_CREW_STATE='state: unknown · source: none · no current-state source available'
-  : > "$state/task.turn-ended"
-  set_mtime "$(( $(date +%s) + 80 ))" "$state/task.turn-ended"
-  : > "$out"
-  watch_bg "$state" "$fakebin" "$out"
-  pid=$!
-  wait_for_exit "$pid" 40 || { reap "$pid"; fail "a turn-end that stopped after working: following done: was swallowed"; }
-  grep -F "signal: $state/task.turn-ended" "$out" >/dev/null \
-    || fail "the stopped turn-end did not name the turn-end signal: $(cat "$out")"
-  pass 'a worker that resumes after done: and then stops without a new status wakes Squad once'
 }
 
 # --- a turn-end whose task record is gone is dropped, not surfaced -------------
@@ -5072,14 +4783,6 @@ test_paused_signal_absorbed
 test_provably_working_signal_absorbed
 test_turn_ended_provably_working_absorbed
 test_turn_ended_not_working_surfaced
-test_turn_ended_one_wake_per_status_state
-test_turn_ended_working_then_stopped_surfaces_once
-test_turn_ended_after_surfaced_working_status_surfaces
-test_turn_ended_without_status_surfaces_each_touch
-test_turn_ended_declared_wait_after_done_stays_quiet
-test_turn_ended_new_commander_line_after_declared_wait_wakes_once
-test_turn_ended_non_commander_status_each_touch_surfaces
-test_turn_ended_working_after_done_then_stopped_surfaces_once
 test_orphan_turn_ended_dropped
 test_orphan_signal_dropped_inside_grace
 test_turn_ended_compaction_without_status_surfaced
