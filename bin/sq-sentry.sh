@@ -1419,11 +1419,13 @@ event_wait_or_sleep() {
   # stderr is kept so a failure records the backend's own reason rather than a
   # guess.
   errfile="$STATE/.event-path-reader.err"
+  : >"$errfile" 2>/dev/null || errfile=/dev/null
   if rec=$(SQUAD_BACKEND_EVENTS_CAPABILITY_CONFIRMED=1 fm_backend_wait_transition "$first_backend" "$first_session" "$POLL" "$STATE" "${windows[@]}" 2>"$errfile"); then
     rc=0
   else
     rc=$?
   fi
+  cat "$errfile" >&2 2>/dev/null || true
   case "$rc" in
     0)
       event_path_recover "$first_backend"
@@ -1510,6 +1512,10 @@ SQUAD_WATCH_DELIVERY_IDENTITY=$(fm_pid_identity "$WATCHER_PID" 2>/dev/null || tr
 printf '%s\n' "$SQUAD_WATCH_DELIVERY_IDENTITY" > "$WATCH_LOCK/pid-identity" 2>/dev/null || true
 
 [ -e "$STATE/.last-heartbeat" ] || touch "$STATE/.last-heartbeat"
+
+# A degradation record names a live episode of this sentry. Only the lock holder
+# writes it, so one left by a dead predecessor is a stale claim about this unit.
+fm_event_path_record_clear "$STATE"
 
 # A merged poll may have queued its terminal wake and then lost the process
 # between receipt publication and fixed-path removal.
