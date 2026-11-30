@@ -135,6 +135,10 @@ case "${1:-}" in
     while [ "$#" -gt 0 ]; do
       if [ "$1" = --workspace ]; then workspace=$2; shift 2; else shift; fi
     done
+    if [ "${SQUAD_FAKE_TUIOS_HANG_CREATE:-0}" = 1 ]; then
+      printf '%s\n' "$$" > "${SQUAD_FAKE_TUIOS_PIDFILE:?}"
+      exec sleep 60
+    fi
     printf '%s\n' "$workspace" > "${SQUAD_FAKE_TUIOS_WORKSPACEFILE:?}"
     printf '%s\n' "${SQUAD_FAKE_TUIOS_LABEL:-$label}" > "${SQUAD_FAKE_TUIOS_WORKSPACENAMEFILE:?}"
     printf '%s\n' "${SQUAD_FAKE_TUIOS_ID:?}"
@@ -577,6 +581,92 @@ EOF
   pass 'a TUIOS provenance read failure on relaunch is recorded as a backend refusal'
 }
 
+# Clause (b), one owner: which backend a base genuinely selects is config/backend
+# alone. An environment override that names another backend must not decide
+# whether the configured backend's refusal is recorded. Here the refused dispatch
+# is an explicit --backend tuios while SQUAD_BACKEND=tmux, so only the base's own
+# config can say the refusal is the configured backend's.
+test_configured_refusal_is_recorded_under_an_env_override() {
+  local rec id out status
+  id=backend-env-under-refusal
+  rec=$(make_case env-under-refusal "$id" '1 2 3')
+  read_case "$rec"
+
+  out=$(RUN_SQUAD_BACKEND=tmux run_spawn "$id" 1 0 --backend tuios)
+  status=$?
+  [ "$status" -ne 0 ] || fail "a starved configured backend must stop the dispatch: $out"
+  assert_present "$HOME_DIR/state/.backend-refusal" \
+    'a refusal of the configured backend must be recorded even when SQUAD_BACKEND names another backend'
+  assert_grep 'backend=tuios' "$HOME_DIR/state/.backend-refusal" 'the record must name the configured backend that refused'
+
+  out=$(RUN_SQUAD_BACKEND=tmux run_spawn "$id" 1 0)
+  status=$?
+  [ "$status" -ne 0 ] || fail "the env override must be refused while the configured refusal stands: $out"
+  [ "$(tmux_invocations)" = 0 ] || fail 'the substituting backend must never be invoked through the env override'
+  pass 'a configured refusal is recorded under an env override and still blocks the substitute'
+}
+
+# Clause (b), one owner, staleness: a record clears when config/backend stops
+# selecting the recorded backend, including the unset and blank cases. A stale
+# refusal must not refuse a plain dispatch whose next action no longer applies.
+test_refusal_clears_when_config_no_longer_selects_the_backend() {
+  local rec id out status variant
+  for variant in removed blank; do
+    id=backend-unconfigured-$variant
+    rec=$(make_case unconfigured-$variant "$id" '1 2 3')
+    read_case "$rec"
+
+    out=$(run_spawn "$id" 1 0)
+    status=$?
+    [ "$status" -ne 0 ] || fail "the starved dispatch must fail ($variant): $out"
+    assert_present "$HOME_DIR/state/.backend-refusal" "the starved dispatch must record the refusal ($variant)"
+
+    if [ "$variant" = removed ]; then
+      rm -f "$HOME_DIR/config/backend"
+    else
+      printf '\n' > "$HOME_DIR/config/backend"
+    fi
+    out=$(run_spawn "$id" 1 0)
+    status=$?
+    expect_code 0 "$status" "a dispatch on a base that no longer selects tuios must not be refused ($variant): $out"
+    assert_not_contains "$out" 'refused the last dispatch' "a stale refusal must not refuse the plain dispatch ($variant)"
+    assert_absent "$HOME_DIR/state/.backend-refusal" "a configuration that stops selecting the refused backend must clear the record ($variant)"
+  done
+  pass 'a refusal record clears when config/backend is removed or blank'
+}
+
+# Clause (b), interrupt in flight: an operator Ctrl-C delivered to the foreground
+# group while the daemon's create call is running is the operator stopping the
+# dispatch, not the backend refusing it. It must leave no record and no capture
+# file. This guards the realistic group interrupt; it is not a discriminating
+# test of the handler-level status carry, which a child-only signal cannot reach.
+test_interrupt_during_create_call_records_no_refusal() {
+  local rec id pid status leftovers
+  id=backend-interrupted-create
+  rec=$(make_case interrupted-create "$id" '')
+  read_case "$rec"
+
+  set -m
+  SQUAD_FAKE_TUIOS_HANG_CREATE=1 SQUAD_FAKE_TUIOS_PIDFILE="$CASE_DIR/create.pid" \
+    spawn_exec "$id" 1 0 > "$CASE_DIR/create.out" 2>&1 &
+  pid=$!
+  set +m
+  for _ in $(seq 1 100); do
+    [ -s "$CASE_DIR/create.pid" ] && break
+    sleep 0.1
+  done
+  [ -s "$CASE_DIR/create.pid" ] || fail 'the dispatch must reach the daemon create call before it is interrupted'
+  kill -INT -- "-$pid"
+  status=0
+  wait "$pid" || status=$?
+  [ "$status" -ne 0 ] || fail 'an interrupted create call must not succeed'
+  assert_absent "$HOME_DIR/state/.backend-refusal" 'an interrupt during the create call must not record a backend refusal'
+  assert_absent "$HOME_DIR/state/$id.meta" 'an interrupted create call must publish no task record'
+  leftovers=("$CASE_DIR"/tmp/sq-spawn-backend.*)
+  [ ! -e "${leftovers[0]}" ] || fail 'an interrupted create call must not leave a capture file behind'
+  pass 'an interrupt during the daemon create call records no backend refusal'
+}
+
 test_refused_configured_backend_is_recorded
 test_divergent_backend_is_refused_while_the_refusal_stands
 test_divergence_without_a_refusal_is_recorded_not_silent
@@ -590,5 +680,8 @@ test_env_override_without_a_refusal_is_announced_and_recorded
 test_task_owned_duplicate_label_on_tmux_is_not_recorded
 test_interrupted_queue_wait_records_no_refusal
 test_relaunch_provenance_read_failure_is_recorded_as_a_backend_refusal
+test_configured_refusal_is_recorded_under_an_env_override
+test_refusal_clears_when_config_no_longer_selects_the_backend
+test_interrupt_during_create_call_records_no_refusal
 
 echo "# all sq-spawn-backend-refusal tests passed"

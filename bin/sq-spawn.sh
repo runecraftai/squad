@@ -766,6 +766,19 @@ spawn_backend_refusal_interrupt() {
 }
 trap spawn_backend_refusal_interrupt INT TERM
 
+# Every failed endpoint call exits through one of these, so an operator interrupt
+# (a 128+ status, which the adapter's subshell may hand back as-is) is classified
+# at the call site rather than depending on whether the trap ran first.
+spawn_backend_adapter_failed() {  # <status>
+  [ "$1" -lt 128 ] || { spawn_backend_refusal_class task; exit "$1"; }
+  exit 1
+}
+
+spawn_backend_create_failed() {  # <status>: 3 is the adapter's task-owned label or provenance collision
+  [ "$1" -ne 3 ] || spawn_backend_refusal_class task
+  spawn_backend_adapter_failed "$1"
+}
+
 spawn_backend_preflight_exit() {
   spawn_backend_refusal_settle 1 || true
   exit 1
@@ -796,11 +809,12 @@ spawn_backend_refusal_settle() {  # <exit-status>
   [ "$status" -lt 128 ] || armed=0
   # Only a failure INSIDE a capture window is a backend refusal: everything
   # between the windows belongs to the task's own setup. A spawn that is not the
-  # base's effective configured backend (a per-task override) says nothing about
-  # the configured backend either.
+  # base's own configured backend (a per-task or environment override) says
+  # nothing about the configured backend, so the refusal record names only what
+  # config/backend selects.
   if [ "$armed" != 1 ] \
      || [ -z "${BACKEND:-}" ] \
-     || [ "$BACKEND" != "$(fm_backend_configured)" ]; then
+     || [ "$BACKEND" != "$(fm_backend_base_configured)" ]; then
     [ -z "$log" ] || rm -f "$log"
     return 0
   fi
@@ -838,7 +852,7 @@ spawn_backend_refusal_guard() {
   recorded=$(fm_backend_refusal_field backend)
   [ -n "$recorded" ] || return 0
   configured=$(fm_backend_base_configured)
-  if [ -n "$configured" ] && [ "$configured" != "$recorded" ]; then
+  if [ "$configured" != "$recorded" ]; then
     fm_backend_refusal_clear
     return 0
   fi
@@ -2279,11 +2293,7 @@ case "$BACKEND" in
     # fob cd's into the worktree. WT_TARGET carries that stable id for the
     # rename-critical worktree-detection steps below; the persisted window= handle
     # stays $T (the name form), which is safe now that rename is disabled.
-    WID=$(fm_backend_tmux_create_task "$SES" "$W" "$PROJ_ABS") || {
-      rc=$?
-      [ "$rc" -ne 3 ] || spawn_backend_refusal_class task
-      exit 1
-    }
+    WID=$(fm_backend_tmux_create_task "$SES" "$W" "$PROJ_ABS") || spawn_backend_create_failed $?
     WT_TARGET="$WID"
     ;;
   herdr)
@@ -2318,9 +2328,10 @@ case "$BACKEND" in
       HERDR_PARENT_LABEL=$(SQUAD_BASE="$HERDR_LABEL_HOME" fm_backend_herdr_workspace_label)
       if [ -e "$HERDR_PRESENTATION_JOURNAL" ] || [ -L "$HERDR_PRESENTATION_JOURNAL" ]; then
         fm_backend_herdr_server_ensure "$HERDR_SES" || {
+          rc=$?
           echo "error: herdr presentation recovery could not ensure its exact named session" >&2
           spawn_backend_refusal_class backend
-          exit 1
+          spawn_backend_adapter_failed "$rc"
         }
         spawn_herdr_presentation_order_lock_acquire "$HERDR_SES" || {
           echo "error: herdr presentation recovery could not acquire its session lock; refusing a concurrent resume" >&2
@@ -2434,7 +2445,7 @@ case "$BACKEND" in
       fi
     fi
     if [ "$HERDR_PROJECTED" -ne 1 ]; then
-      HERDR_CONTAINER_RAW=$(SQUAD_BASE="$HERDR_LABEL_HOME" fm_backend_herdr_container_ensure "$PROJ_ABS" "$HERDR_LAUNCHER_RELATIONSHIP") || exit 1
+      HERDR_CONTAINER_RAW=$(SQUAD_BASE="$HERDR_LABEL_HOME" fm_backend_herdr_container_ensure "$PROJ_ABS" "$HERDR_LAUNCHER_RELATIONSHIP") || spawn_backend_adapter_failed $?
       # fm_backend_herdr_container_ensure echoes "<session>:<workspace_id>\t<seeded_default_tab_id>"
       # (the second field empty when this call ADOPTED a pre-existing workspace
       # rather than creating a fresh one). Split on the guaranteed single tab
@@ -2445,11 +2456,7 @@ case "$BACKEND" in
       HERDR_SEEDED_DEFAULT_TAB_ID=${HERDR_CONTAINER_RAW#*$'\t'}
       HERDR_SES=${CONTAINER%%:*}
       HERDR_WORKSPACE_ID=${CONTAINER#*:}
-      HERDR_TASK_IDS=$(SQUAD_BASE="$HERDR_LABEL_HOME" fm_backend_herdr_create_task "$CONTAINER" "$W" "$PROJ_ABS" "$HERDR_SEEDED_DEFAULT_TAB_ID") || {
-        rc=$?
-        [ "$rc" -ne 3 ] || spawn_backend_refusal_class task
-        exit 1
-      }
+      HERDR_TASK_IDS=$(SQUAD_BASE="$HERDR_LABEL_HOME" fm_backend_herdr_create_task "$CONTAINER" "$W" "$PROJ_ABS" "$HERDR_SEEDED_DEFAULT_TAB_ID") || spawn_backend_create_failed $?
       read -r HERDR_TAB_ID HERDR_PANE_ID <<EOF
 $HERDR_TASK_IDS
 EOF
@@ -2461,12 +2468,8 @@ EOF
     T="$HERDR_SES:$HERDR_PANE_ID"
     ;;
   zellij)
-    ZELLIJ_SES=$(fm_backend_zellij_container_ensure) || exit 1
-    ZELLIJ_TASK_IDS=$(fm_backend_zellij_create_task "$ZELLIJ_SES" "$W" "$PROJ_ABS") || {
-      rc=$?
-      [ "$rc" -ne 3 ] || spawn_backend_refusal_class task
-      exit 1
-    }
+    ZELLIJ_SES=$(fm_backend_zellij_container_ensure) || spawn_backend_adapter_failed $?
+    ZELLIJ_TASK_IDS=$(fm_backend_zellij_create_task "$ZELLIJ_SES" "$W" "$PROJ_ABS") || spawn_backend_create_failed $?
     read -r ZELLIJ_TAB_ID ZELLIJ_PANE_ID <<EOF
 $ZELLIJ_TASK_IDS
 EOF
@@ -2477,7 +2480,7 @@ EOF
     T="$ZELLIJ_SES:$ZELLIJ_PANE_ID"
     ;;
   tuios)
-    TUIOS_SES=$(fm_backend_tuios_container_ensure "$PROJ_ABS") || exit 1
+    TUIOS_SES=$(fm_backend_tuios_container_ensure "$PROJ_ABS") || spawn_backend_adapter_failed $?
     TUIOS_BOOT_ID=$(fm_backend_tuios_boot_id "$TUIOS_SES" 2>/dev/null) || TUIOS_BOOT_ID=
     TUIOS_WINDOW_ID=
     TUIOS_WORKSPACE_ID=
@@ -2495,16 +2498,13 @@ EOF
       echo "tuios: reusing the recorded agentless task window $TUIOS_SES:$TUIOS_WINDOW_ID" >&2
       RELAUNCH_WINDOW_REUSED=1
       TUIOS_WORKSPACE_ID=$(fm_backend_tuios_workspace_for_window "$TUIOS_SES" "$TUIOS_WINDOW_ID") || {
+        rc=$?
         echo 'error: TUIOS task workspace provenance could not be read' >&2
         spawn_backend_refusal_class backend
-        exit 1
+        spawn_backend_adapter_failed "$rc"
       }
     else
-      TUIOS_TASK_IDS=$(fm_backend_tuios_create_task "$TUIOS_SES" "$W" "$PROJ_ABS") || {
-        rc=$?
-        [ "$rc" -ne 3 ] || spawn_backend_refusal_class task
-        exit 1
-      }
+      TUIOS_TASK_IDS=$(fm_backend_tuios_create_task "$TUIOS_SES" "$W" "$PROJ_ABS") || spawn_backend_create_failed $?
       TUIOS_ABORT_CLEANUP=1
       read -r TUIOS_WINDOW_ID TUIOS_WORKSPACE_ID <<EOF || true
 $TUIOS_TASK_IDS
@@ -2520,12 +2520,13 @@ EOF
     # The session is validated and its protocol guarded BEFORE a terminal exists:
     # a narrower or older core, an unreachable one, or a different session must
     # refuse here, with no task endpoint created and no core started.
-    HERDR_CORE_SESSION=$(fm_backend_herdr_core_container_ensure "$PROJ_ABS") || exit 1
+    HERDR_CORE_SESSION=$(fm_backend_herdr_core_container_ensure "$PROJ_ABS") || spawn_backend_adapter_failed $?
     HERDR_CORE_CORE_ID=$(fm_backend_herdr_core_core_id "$HERDR_CORE_SESSION") || {
+      rc=$?
       echo 'error: herdr-core core identity is unreadable; refusing to create a task endpoint' >&2
-      exit 1
+      spawn_backend_adapter_failed "$rc"
     }
-    HERDR_CORE_ADDRESS=$(fm_backend_herdr_core_create_task "$HERDR_CORE_SESSION" "$W" "$PROJ_ABS") || exit 1
+    HERDR_CORE_ADDRESS=$(fm_backend_herdr_core_create_task "$HERDR_CORE_SESSION" "$W" "$PROJ_ABS") || spawn_backend_adapter_failed $?
     HERDR_CORE_ABORT_CLEANUP=1
     if ! fm_backend_opaque_address_valid "$HERDR_CORE_ADDRESS"; then
       echo "error: herdr-core did not return a usable opaque address for $W" >&2
@@ -2534,8 +2535,8 @@ EOF
     T="$HERDR_CORE_SESSION:$HERDR_CORE_ADDRESS"
     ;;
   cmux)
-    fm_backend_cmux_container_ensure || exit 1
-    CMUX_TASK_IDS=$(fm_backend_cmux_create_task "$W" "$PROJ_ABS") || exit 1
+    fm_backend_cmux_container_ensure || spawn_backend_adapter_failed $?
+    CMUX_TASK_IDS=$(fm_backend_cmux_create_task "$W" "$PROJ_ABS") || spawn_backend_adapter_failed $?
     read -r CMUX_WORKSPACE_ID CMUX_SURFACE_ID <<EOF
 $CMUX_TASK_IDS
 EOF
@@ -2569,11 +2570,11 @@ EOF
     # Worktree creation must not substitute its own terminal for the shared host
     # tab. Close only the exact returned endpoint before creating the mission tab.
     if [ -n "$ORCA_TERMINAL" ]; then
-      fm_backend_orca_close "$ORCA_TERMINAL" || exit 1
+      fm_backend_orca_close "$ORCA_TERMINAL" || spawn_backend_adapter_failed $?
       ORCA_TERMINAL=
     fi
     spawn_backend_refusal_class backend
-    ORCA_TERMINAL=$(fm_backend_orca_terminal_create "$ORCA_HOST_WORKSPACE_ID" "$W") || exit 1
+    ORCA_TERMINAL=$(fm_backend_orca_terminal_create "$ORCA_HOST_WORKSPACE_ID" "$W") || spawn_backend_adapter_failed $?
     ORCA_MISSION_TAB=$ORCA_TERMINAL
     T="$ORCA_TERMINAL"
     ;;

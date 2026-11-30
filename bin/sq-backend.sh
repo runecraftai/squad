@@ -248,9 +248,9 @@ fm_backend_detect_cmux_app_is_ancestor() {
 # spawns - SQUAD_BACKEND, then the first non-empty line of config/backend - or
 # empty when nothing is explicitly configured. Runtime auto-detection and the
 # tmux default are resolution, never configuration, so they are absent here.
-# This is the single owner of that question: fm_backend_name builds on it, and
-# callers comparing an explicit per-task `--backend` against the configured
-# backend (sq-spawn.sh's divergence guard and refusal latch) read it here.
+# This is the resolution owner for a new spawn: fm_backend_name builds on it. The
+# divergence guard and the refusal record read fm_backend_base_configured instead,
+# so an environment override never decides what the base configures.
 fm_backend_configured() {
   if [ -n "${SQUAD_BACKEND:-}" ]; then
     printf '%s' "$SQUAD_BACKEND"
