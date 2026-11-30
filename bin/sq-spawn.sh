@@ -862,7 +862,7 @@ spawn_backend_refusal_guard() {
   current=$(fm_backend_base_configured)
   changed=0
   if [ -n "$current" ]; then
-    if fm_backend_is_known "$current" && [ "$current" != "$refused_config" ] && [ "$current" != "$recorded" ]; then
+    if fm_backend_is_known "$current" && [ "$current" != "$recorded" ]; then
       changed=1
     fi
   elif [ "$source" = config ]; then

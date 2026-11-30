@@ -139,6 +139,9 @@ case "${1:-}" in
       printf '%s\n' "$$" > "${SQUAD_FAKE_TUIOS_PIDFILE:?}"
       exec sleep 60
     fi
+    if [ -n "${SQUAD_FAKE_TUIOS_NEW_WINDOW_ERR:-}" ]; then
+      printf '%s\n' "$SQUAD_FAKE_TUIOS_NEW_WINDOW_ERR" >&2
+    fi
     if [ -n "${SQUAD_FAKE_TUIOS_NEW_WINDOW_RC:-}" ]; then
       exit "$SQUAD_FAKE_TUIOS_NEW_WINDOW_RC"
     fi
@@ -703,10 +706,12 @@ test_env_selected_refusal_survives_env_change_and_clears_on_a_served_spawn() {
 
 # Clause (b), one owner, split selection: config/backend names tmux while
 # SQUAD_BACKEND names tuios. The override's refused tuios dispatch is still the
-# base's selection, so it is recorded. A later plain dispatch resolves to the
-# configured tmux, and that substitute is refused while the record stands.
-test_env_refusal_under_a_differing_config_is_recorded_and_blocks_the_config_backend() {
-  local rec id out status before
+# base's selection, so it is recorded with source=env. Once the environment is
+# withdrawn, config/backend names tmux - a different backend from the recorded
+# one - which is an explicit configuration change, so the record clears and the
+# configured tmux takes the mission. A bare environment change never does this.
+test_env_refusal_is_cleared_when_config_names_another_backend() {
+  local rec id out status
   id=backend-config-env-split
   rec=$(make_case config-env-split "$id" '1 2 3')
   read_case "$rec"
@@ -716,14 +721,34 @@ test_env_refusal_under_a_differing_config_is_recorded_and_blocks_the_config_back
   status=$?
   [ "$status" -ne 0 ] || fail "the environment-selected tuios must stop the dispatch when it refuses: $out"
   assert_grep 'backend=tuios' "$HOME_DIR/state/.backend-refusal" 'the environment-selected refusal must be recorded under a differing config'
-  before=$(tmux_invocations)
+  assert_grep 'source=env' "$HOME_DIR/state/.backend-refusal" 'the environment-selected refusal must be stamped env'
 
   out=$(run_spawn "$id" 1 0)
   status=$?
-  [ "$status" -ne 0 ] || fail "the configured tmux must not take the mission while the tuios refusal stands: $out"
-  assert_contains "$out" 'refusing to spawn' 'the plain dispatch must be refused by the standing record'
-  [ "$(tmux_invocations)" = "$before" ] || fail 'the configured tmux must never be invoked while the record stands'
-  pass 'an environment refusal under a differing config is recorded and blocks the configured backend'
+  expect_code 0 "$status" "the configured tmux must take the mission once config/backend names it: $out"
+  assert_contains "$out" 'cleared the tuios refusal' \
+    'the configuration naming another backend must clear the env-stamped record and say so'
+  assert_absent "$HOME_DIR/state/.backend-refusal" 'an env-stamped record must clear when config/backend names another backend'
+  pass 'an environment-stamped refusal clears when config/backend names another backend'
+}
+
+# Clause (b), endpoint text: a TUIOS new-window refusal records the daemon's own
+# stderr, not the generic fallback, and the operator still sees the same text.
+test_endpoint_refusal_records_the_daemons_own_text() {
+  local rec id out status daemon_text
+  id=backend-new-window-daemon-text
+  daemon_text='error: daemon refused window creation: workspace 2 is read-only'
+  rec=$(make_case new-window-daemon-text "$id" '')
+  read_case "$rec"
+
+  out=$(SQUAD_FAKE_TUIOS_NEW_WINDOW_RC=1 SQUAD_FAKE_TUIOS_NEW_WINDOW_ERR="$daemon_text" run_spawn "$id" 1 0)
+  status=$?
+  [ "$status" -ne 0 ] || fail "a refused new-window must stop the dispatch: $out"
+  assert_contains "$out" "$daemon_text" 'the daemon text must still reach the operator'
+  assert_grep "reason=$daemon_text" "$HOME_DIR/state/.backend-refusal" 'the record must carry the daemon own refusal text'
+  assert_no_grep 'without a captured message' "$HOME_DIR/state/.backend-refusal" 'the record must not fall back to the generic message'
+  [ "$(tmux_invocations)" = 0 ] || fail 'a refused new-window must not touch another backend'
+  pass 'a TUIOS new-window refusal records the daemon own refusal text'
 }
 
 # Clause (b), one owner, ambient resolution: a base that selects nothing resolves to
@@ -966,11 +991,12 @@ test_configured_refusal_is_recorded_under_an_env_override
 test_refusal_clears_when_config_no_longer_selects_the_backend
 test_interrupt_during_create_call_records_no_refusal
 test_env_selected_refusal_survives_env_change_and_clears_on_a_served_spawn
-test_env_refusal_under_a_differing_config_is_recorded_and_blocks_the_config_backend
+test_env_refusal_is_cleared_when_config_names_another_backend
 test_ambient_default_refusal_records_nothing
 test_contended_allocation_queue_records_no_refusal
 test_dispatch_queued_behind_a_long_head_keeps_its_turn
 test_new_window_refusal_with_status_3_is_recorded
+test_endpoint_refusal_records_the_daemons_own_text
 test_unknown_env_backend_is_rejected_without_a_record
 test_env_selected_refusal_is_cleared_by_an_explicit_config_change
 test_relaunch_on_its_recorded_backend_proceeds_while_another_refusal_stands
