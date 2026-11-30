@@ -321,12 +321,98 @@ after_checked=$(sed -n 's/^checked=//p' "$EVENT_RECORD")
 # Bounded retry, not a latch: once the backoff window elapses the splice tries
 # the reader again, and the retry cost doubles up to the configured cap.
 before_calls=$(wc -l < "$TMP/wtcalls" | tr -d '[:space:]')
-command sleep 1.2
+_event_cap_retry_at=0
 event_wait_or_sleep 2>> "$TMP/ev.err"
 after_calls=$(wc -l < "$TMP/wtcalls" | tr -d '[:space:]')
 [ "$after_calls" -gt "$before_calls" ] || fail "a dead event path must keep retrying after the backoff, got $before_calls -> $after_calls reader attempts"
 [ "$_event_cap_backoff" -le "$EVENT_CAP_RETRY_MAX_SECS" ] || fail "retry backoff must stay bounded, got $_event_cap_backoff"
 [ "$_event_cap_backoff" -gt 1 ] || fail "a repeated failure must widen the retry backoff, got $_event_cap_backoff"
 pass "event_wait_or_sleep: a path that stays dead keeps reporting degraded and keeps retrying on a bounded backoff"
+
+# --- case 4: a failed capability probe is a reader failure, never a silent off --
+
+reset_state
+record_live_sentry || fail "could not record a live sentry for the probe case"
+fm_write_meta "$STATE_DIR/tk8.meta" "window=default:wG:pQ" "backend=herdr" "kind=strike"
+EVENT_CAP_FAIL_MAX=2
+EVENT_CAP_RETRY_BASE_SECS=1
+EVENT_CAP_RETRY_MAX_SECS=1
+PROBE_OK=0
+PROBE_CALLS=0
+# shellcheck disable=SC2329 # Runtime overrides called by the isolated sentry.
+fm_backend_events_capable() { PROBE_CALLS=$((PROBE_CALLS + 1)); [ "$PROBE_OK" = 1 ]; }
+# shellcheck disable=SC2329 # Runtime overrides called by the isolated sentry.
+fm_backend_wait_transition() { printf 'WT\n' >> "$TMP/wtcalls"; return 1; }
+: > "$TMP/wtcalls"
+: > "$TMP/ev.err"
+run_events "$TMP/ev.err" 1
+[ ! -e "$EVENT_RECORD" ] || fail "one failed probe is below the threshold and must not publish a record yet"
+run_events "$TMP/ev.err" 1
+[ -e "$EVENT_RECORD" ] || fail "a failed probe at the threshold must publish the degradation record, not switch the path off silently"
+grep -q '^failures=2$' "$EVENT_RECORD" || fail "the probe failure count must be recorded: $(cat "$EVENT_RECORD")"
+grep -qF 'capability probe failed' "$EVENT_RECORD" || fail "the probe failure reason must be recorded: $(cat "$EVENT_RECORD")"
+[ ! -s "$TMP/wtcalls" ] || fail "a failed probe must not reach the reader"
+case "$(run_guard)" in
+  *'DEGRADED'*) : ;;
+  *) fail "a failed probe at the threshold must report DEGRADED on the guard surface" ;;
+esac
+calls_before=$PROBE_CALLS
+command sleep 1.2
+PROBE_OK=1
+event_wait_or_sleep 2>> "$TMP/ev.err"
+[ "$PROBE_CALLS" -gt "$calls_before" ] || fail "a degraded probe path must re-probe after the bounded backoff"
+[ ! -e "$EVENT_RECORD" ] || fail "a probe that passes again must clear the degradation record"
+grep -q 'RECOVERED' "$TMP/ev.err" || fail "a probe that passes again must report the recovery: $(cat "$TMP/ev.err")"
+[ -s "$TMP/wtcalls" ] || fail "a recovered probe must let the reader wait again"
+pass "event_wait_or_sleep: failed capability probes count toward the threshold, publish DEGRADED, re-probe on backoff, and recover visibly"
+
+# --- case 5: an empty window set never leaves a degraded path latched off ----
+
+reset_state
+record_live_sentry || fail "could not record a live sentry for the window-latch case"
+fm_write_meta "$STATE_DIR/tk9.meta" "window=default:wG:pQ" "backend=herdr" "kind=strike"
+# shellcheck disable=SC2034 # Read by the sourced sentry's event-wait splice.
+EVENT_CAP_FAIL_MAX=1
+# shellcheck disable=SC2034 # Read by the sourced sentry's event-wait splice.
+EVENT_CAP_RETRY_BASE_SECS=60
+# shellcheck disable=SC2034 # Read by the sourced sentry's event-wait splice.
+EVENT_CAP_RETRY_MAX_SECS=60
+PROBE_CALLS=0
+# shellcheck disable=SC2329 # Runtime overrides called by the isolated sentry.
+fm_backend_events_capable() { PROBE_CALLS=$((PROBE_CALLS + 1)); return 0; }
+# shellcheck disable=SC2329 # Runtime overrides called by the isolated sentry.
+fm_backend_wait_transition() { printf 'WT\n' >> "$TMP/wtcalls"; return 2; }
+: > "$TMP/wtcalls"
+: > "$TMP/ev.err"
+run_events "$TMP/ev.err" 1
+[ -e "$EVENT_RECORD" ] || fail "the first reader failure at threshold 1 must publish the record"
+rm -f "$STATE_DIR/tk9.meta"
+event_wait_or_sleep 2>> "$TMP/ev.err"
+[ ! -e "$EVENT_RECORD" ] || fail "a cycle with no push-capable window must clear the record"
+fm_write_meta "$STATE_DIR/tk9.meta" "window=default:wG:pQ" "backend=herdr" "kind=strike"
+# shellcheck disable=SC2329 # Runtime overrides called by the isolated sentry.
+fm_backend_wait_transition() { printf 'WT\n' >> "$TMP/wtcalls"; return 1; }
+calls_before=$PROBE_CALLS
+wt_before=$(wc -l < "$TMP/wtcalls" | tr -d '[:space:]')
+event_wait_or_sleep 2>> "$TMP/ev.err"
+[ "$PROBE_CALLS" -gt "$calls_before" ] || fail "a returning window must re-probe the capability, not reuse a stale off verdict"
+wt_after=$(wc -l < "$TMP/wtcalls" | tr -d '[:space:]')
+[ "$wt_after" -gt "$wt_before" ] || fail "a returning window must reach the reader again (wait calls $wt_before -> $wt_after)"
+pass "event_wait_or_sleep: an empty window cycle invalidates the verdict, so a returning window re-probes and re-enables"
+
+# --- case 6: the record and guard line carry no terminal control bytes --------
+
+reset_state
+record_live_sentry || fail "could not record a live sentry for the sanitizer case"
+fm_write_meta "$STATE_DIR/tk10.meta" "window=default:wG:pQ" "backend=herdr" "kind=strike"
+ESC=$(printf '\033')
+BEL=$(printf '\007')
+fm_event_path_record_write "$STATE_DIR" herdr 3 "$(printf 'bad\033[2J\tline\007\rend')" "$(date +%s)"
+guard_out=$(run_guard)
+case "$guard_out" in *'bad'*) : ;; *) fail "the guard line must still name the reason: '$guard_out'" ;; esac
+case "$guard_out" in *"$ESC"*) fail "a backend escape sequence must never reach the guard line: '$guard_out'" ;; *) : ;; esac
+case "$guard_out" in *"$BEL"*) fail "a control byte must never reach the guard line: '$guard_out'" ;; *) : ;; esac
+[ "$(fm_event_path_clean "$(printf 'a\033b\007c')")" = "abc" ] || fail "the record sanitizer must delete control bytes"
+pass "record sanitizer: escape and control bytes never reach the record or the guard line"
 
 echo "# sq-supervision-events.test.sh: all assertions passed"

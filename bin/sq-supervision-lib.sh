@@ -126,7 +126,7 @@ fm_event_path_record_write() {
 
 # fm_event_path_clean <text>: one record-safe line, bounded, no control bytes.
 fm_event_path_clean() {
-  printf '%s' "$1" | tr '\t\r\n' '   ' | cut -c1-400
+  printf '%s' "$1" | tr '\t\r\n' '   ' | tr -d '[:cntrl:]' | cut -c1-400
 }
 
 # fm_event_path_record_clear <state-dir>: drop the record and its abandoned
@@ -176,19 +176,21 @@ fm_event_path_record_read() {
 # sentry confirmed it within the grace window, so a record left behind by a dead
 # sentry never claims the path is down today.
 fm_event_path_degraded_desc() {
-  local state=$1 grace=${2:-${SQUAD_GUARD_GRACE:-300}} age
+  local state=$1 grace=${2:-${SQUAD_GUARD_GRACE:-300}} age backend reason
   SQUAD_EVENT_PATH_DESC=""
   fm_event_path_record_read "$state" || return 1
   age=$(( $(date +%s) - EVENT_PATH_CHECKED ))
   [ "$age" -le "$grace" ] || return 1
-  if [ -n "$EVENT_PATH_BACKEND" ]; then
+  backend=$(fm_event_path_clean "$EVENT_PATH_BACKEND")
+  reason=$(fm_event_path_clean "${EVENT_PATH_REASON:-reason unrecorded}")
+  if [ -n "$backend" ]; then
     # shellcheck disable=SC2034 # Read by callers (sq-guard.sh) after sourcing.
     SQUAD_EVENT_PATH_DESC=$(printf 'the %s event path is disabled after %s consecutive reader failures (%s); the sentry is polling and retrying' \
-      "$EVENT_PATH_BACKEND" "$EVENT_PATH_FAILURES" "${EVENT_PATH_REASON:-reason unrecorded}")
+      "$backend" "$EVENT_PATH_FAILURES" "$reason")
   else
     # shellcheck disable=SC2034 # Read by callers (sq-guard.sh) after sourcing.
     SQUAD_EVENT_PATH_DESC=$(printf 'the event path is disabled after %s consecutive reader failures (%s); the sentry is polling and retrying' \
-      "$EVENT_PATH_FAILURES" "${EVENT_PATH_REASON:-reason unrecorded}")
+      "$EVENT_PATH_FAILURES" "$reason")
   fi
   return 0
 }

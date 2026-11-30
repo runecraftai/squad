@@ -230,7 +230,8 @@ PAUSE_MAX_SECS=${SQUAD_PAUSE_MAX_SECS:-3600}  # one age-out escalation per decla
 # names the backend, the count, and the reason for the guard and health
 # surfaces, and the loop keeps retrying with bounded exponential backoff
 # (EVENT_CAP_RETRY_BASE_SECS doubling to EVENT_CAP_RETRY_MAX_SECS), re-enabling
-# and saying so as soon as a wait or a capability re-probe succeeds again.
+# and saying so as soon as a reader wait succeeds again. A failed capability
+# probe counts toward the same threshold as a reader failure.
 EVENT_CAP_FAIL_MAX=${SQUAD_EVENT_CAP_FAIL_MAX:-3}
 EVENT_CAP_RETRY_BASE_SECS=${SQUAD_EVENT_CAP_RETRY_BASE_SECS:-60}
 EVENT_CAP_RETRY_MAX_SECS=${SQUAD_EVENT_CAP_RETRY_MAX_SECS:-900}
@@ -1366,28 +1367,28 @@ event_wait_or_sleep() {
   if [ "${#windows[@]}" -eq 0 ]; then
     # No push-capable window on this base: the event path does not apply, so a
     # record left by an earlier cycle would be a stale claim about this unit.
+    # The verdict is dropped too, so a returning window is probed again.
     event_path_recover tmux quiet
+    _event_cap_key=""
+    _event_cap_ok=0
+    _event_cap_fails=0
     sleep "$POLL"
     return
   fi
 
-  # Memoized capability probe (fm_backend_events_capable runs a heavy schema
-  # read); re-probed only when the backend/session key changes, and on each
-  # bounded retry below.
+  # Memoized capability verdict (fm_backend_events_capable runs a heavy schema
+  # read): it is reset when the backend/session key changes or the window set
+  # disappears, and only a passed probe leaves _event_cap_ok=1.
   if [ "$_event_cap_key" != "$first_backend:$first_session" ]; then
     _event_cap_key="$first_backend:$first_session"
-    if fm_backend_events_capable "$first_backend" "$first_session"; then
-      _event_cap_ok=1
-    else
-      _event_cap_ok=0
-    fi
+    _event_cap_ok=0
     _event_cap_fails=0
     event_path_recover "$first_backend" quiet
   fi
 
-  if [ "$_event_cap_degraded" = 1 ]; then
+  if [ "$_event_cap_ok" != 1 ]; then
     now=$(date +%s)
-    if [ "$now" -lt "$_event_cap_retry_at" ]; then
+    if [ "$_event_cap_degraded" = 1 ] && [ "$now" -lt "$_event_cap_retry_at" ]; then
       # Inside the backoff window: keep the record fresh (a live sentry still
       # owns this degradation) and take the ordinary poll.
       fm_event_path_record_write "$STATE" "$first_backend" "$_event_cap_fails" \
@@ -1395,22 +1396,19 @@ event_wait_or_sleep() {
       sleep "$POLL"
       return
     fi
-    # Bounded retry: the capability probe itself may be what was broken, so it
-    # is re-run before the wait is attempted again.
+    # A failed probe is a reader failure: it counts toward the threshold, and
+    # past it the path is published as degraded with a scheduled retry. Below
+    # the threshold the next cycle probes again, so the path never rests here.
     if fm_backend_events_capable "$first_backend" "$first_session"; then
       _event_cap_ok=1
     else
       _event_cap_fails=$((_event_cap_fails + 1))
-      event_path_degrade "$first_backend" "capability probe failed"
+      if [ "$_event_cap_fails" -ge "$EVENT_CAP_FAIL_MAX" ]; then
+        event_path_degrade "$first_backend" "capability probe failed"
+      fi
       sleep "$POLL"
       return
     fi
-  fi
-  if [ "$_event_cap_ok" != 1 ]; then
-    # Never capable on this base (a version/schema gate, not a runtime
-    # failure): the poll loop is the whole path, exactly as before.
-    sleep "$POLL"
-    return
   fi
 
   # Keep a clean no-event return from triggering the caller's errexit. A
@@ -1438,7 +1436,7 @@ event_wait_or_sleep() {
       # keep retrying on the bounded backoff instead of switching off.
       _event_cap_fails=$((_event_cap_fails + 1))
       if [ "$_event_cap_fails" -ge "$EVENT_CAP_FAIL_MAX" ]; then
-        detail=$(head -n 1 "$errfile" 2>/dev/null | tr -d '\r' | cut -c1-200)
+        detail=$(fm_event_path_clean "$(head -n 1 "$errfile" 2>/dev/null)")
         if [ -n "$detail" ]; then
           event_path_degrade "$first_backend" "connect/subscribe failure: $detail"
         else
