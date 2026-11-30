@@ -32,7 +32,7 @@ Outside the toolbelt, the drill package's manual `make mutation` target runs gre
 | `sq-decision-hold.sh`    | Create, verify, complete, and resolve durable commander-held decisions                 |
 | `sq-card-lint.sh`        | Warning-only decision-card grammar drift check for report and decision records          |
 | `sq-brief.sh`            | Scaffold ship (explicit `--mode`), recon, XO-charter, and Herdr-lab briefs; strike and recon briefs require an explicit playbook decision (`--playbook <id>@<version>`, or a one-line `--no-playbook` reason none applies), and `--profile` attaches a constraint set to a selected playbook   |
-| `sq-drill-drive.sh`      | Drive AXI calls with bounded failed-run custody recovery; its header owns the retry and stop contract |
+| `sq-drill-drive.sh`      | Drive AXI calls with bounded failed-run custody recovery; declares a known CI-monitor wait once instead of per poll; its header owns the retry, wait and stop contract |
 | `sq-drill-sandbox-gc.sh` | Remove stale, unreferenced `/tmp/drill-execution-policy-*` drill sandboxes older than a 6-hour grace window (`--grace-minutes`/`SQUAD_DRILL_SANDBOX_GRACE_MINUTES`, `--dry-run` lists only), started detached by bootstrap so a full tmpfs never wedges step agents |
 | `sq-herdr-lab.sh`        | Provision and guardedly operate an isolated, never-default Herdr lab session         |
 | `sq-install-herdr.sh`    | Install CI's exact-version Herdr pin with official asset URL, SHA-256, and protocol checks |

@@ -23,6 +23,15 @@ if [ "$MODE" = missing ]; then
   printf 'drill: executable not found\n' >&2
   exit 127
 fi
+# `drill runs --limit N`: the branch listing fm_drill_current_run verifies a
+# terminal snapshot against, so a finished run still resolves to a full capture.
+if [ "${1:-}" = runs ]; then
+  st=running
+  [ -e "$RECOVERY_TEST/ended-ok" ] && st=completed
+  [ -e "$RECOVERY_TEST/ended-bad" ] && st=failed
+  printf '%s feature %s\n' "$st" "$RECOVERY_HEAD"
+  exit 0
+fi
 case "$2" in
   run|respond)
     for arg in "$@"; do
@@ -37,13 +46,26 @@ case "$2" in
     count=$(wc -l < "$RECOVERY_TEST/count" | tr -d ' ')
     count=$((count + 1))
     echo x >> "$RECOVERY_TEST/count"
-    if [ "$MODE" = gate ] || { { [ "$MODE" = retry-gate ] || [ "$MODE" = orphan ]; } && [ "$count" -eq 2 ]; }; then
-      printf 'run:\n  id: run-%s\n  status: running\ngate:\n  step: review\n  action: ask-user\n' "$count"
+    if [ "$MODE" = gate ] || [ "$MODE" = wait ] || { { [ "$MODE" = retry-gate ] || [ "$MODE" = orphan ]; } && [ "$count" -eq 2 ]; }; then
+      if [ "$MODE" = wait ]; then
+        printf 'run:\n  id: run-1\n  status: running\n  branch: feature\n'
+      else
+        printf 'run:\n  id: run-%s\n  status: running\ngate:\n  step: review\n  action: ask-user\n' "$count"
+      fi
       exit 0
     fi
     printf 'run:\n  id: run-%s\n  status: failed\n  branch: feature\noutcome: %s\n' "$count" "${OUTCOME:-failed}"
     exit 1 ;;
   status)
+    if [ -z "${4:-}" ]; then
+      # Bare `axi status`: this branch's current run, the drive's wait read.
+      st=running
+      [ -e "$RECOVERY_TEST/ended-ok" ] && st=completed
+      [ -e "$RECOVERY_TEST/ended-bad" ] && st=failed
+      printf 'run:\n  id: run-1\n  status: %s\n  branch: feature\n  head: %s\n' "$st" "$RECOVERY_HEAD"
+      [ "$st" = running ] || printf 'outcome: %s\n' "$([ "$st" = completed ] && printf passed || printf failed)"
+      exit 0
+    fi
     printf 'run:\n  id: %s\n  status: failed\n  branch: %s\n' "$4" "${RUN_BRANCH:-feature}"
     printf 'branch_sync:\n  state: %s\n  local:\n    head: %s\n' "${CUSTODY:-user_owned}" "$RECOVERY_HEAD"
     if [ "${CUSTODY:-}" = pipeline_owned ]; then
@@ -243,3 +265,46 @@ drive respond --intent intent --specialized-review
 expect_code 2 "$RC" 'specialized-review is refused on respond'
 [ ! -s "$TMP/calls" ] || fail 'run-only flag reached Drill on respond'
 pass 'specialized-review is run-only'
+
+# --- a long external wait is declared once, not re-reported per poll -----------
+# The measured storm (2026-11-26): a delivery already reported done sat in the drill
+# CI monitor, this helper returned at the CI-ready point on every poll, and each
+# return's turn edge woke Squad - one wake every 30-50s for hours. The wait is a
+# KNOWN external dependency, so the helper declares it once in Squad's existing
+# external-wait vocabulary and appends nothing on later polls of the same wait.
+reset_case wait
+rm -f "$TMP/ended-ok" "$TMP/ended-bad"
+drive run --intent intent
+expect_code 0 "$RC" 'a CI-monitor wait is still a normal return'
+expect_code 1 "$(grep -c '^paused: awaiting external merge or close of the drill CI monitor (run run-1)$' "$SQUAD_BASE/state/probe.status")" \
+  'the external wait is declared exactly once'
+drive run --intent intent
+drive run --intent intent
+expect_code 1 "$(grep -c '^paused: ' "$SQUAD_BASE/state/probe.status")" \
+  'repeated polls of one wait declare it no further'
+expect_code 1 "$(wc -l < "$SQUAD_BASE/state/probe.status" | tr -d ' ')" \
+  'no per-poll status line is appended'
+pass 'a long external wait is declared once and never re-declared per poll'
+
+# --- the declared wait is reported once when it ends ---------------------------
+: > "$TMP/ended-ok"
+drive run --intent intent
+assert_grep 'done: drill CI monitor ended: run run-1 merged or closed' "$SQUAD_BASE/state/probe.status" \
+  'the merge that ended the wait is reported'
+drive run --intent intent
+expect_code 1 "$(grep -c 'drill CI monitor ended' "$SQUAD_BASE/state/probe.status")" \
+  'the end of the wait is reported exactly once'
+pass 'a declared wait reports its end exactly once'
+
+# --- a wait that ends badly is reported once, with its reason -------------------
+reset_case wait
+rm -f "$TMP/ended-ok" "$TMP/ended-bad"
+drive run --intent intent
+: > "$TMP/ended-bad"
+drive run --intent intent
+assert_grep 'failed: drill CI monitor ended: run run-1 failed/failed' "$SQUAD_BASE/state/probe.status" \
+  'a failed or expired wait is reported with its reason'
+drive run --intent intent
+expect_code 1 "$(grep -c 'drill CI monitor ended' "$SQUAD_BASE/state/probe.status")" \
+  'a failed wait is reported exactly once'
+pass 'a failed or expired wait is reported once with its reason'

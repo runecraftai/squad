@@ -90,13 +90,6 @@ seen_sig() {
   if [ "$(uname)" = Darwin ]; then stat -f '%z:%Fm' "$1" 2>/dev/null; else stat -c '%s:%Y' "$1" 2>/dev/null; fi
 }
 
-# Prime <file>'s .seen-* suppressor to its CURRENT signature, so the per-poll
-# no-verb signal scan (which watches every *.turn-ended for a size:mtime change)
-# treats a just-created or just-backdated turn-ended marker as already seen.
-# Busy-expiry fixtures create/backdate turn-ended directly (there is no real
-# harness touching it), so without this the marker's own first sighting would
-# fire an unrelated "signal:" wake and mask the static-busy assertion under
-# test. Call again after any further touch/set_mtime on the same file.
 # Wraps the case's fake tmux so `capture-pane -S -N` returns only the last N lines
 # of the fixture, as a real pane's bottom-anchored capture does. Without this the
 # fake returns the whole fixture and a tall pane's above-tail content is invisible.
@@ -119,10 +112,22 @@ SH
   chmod +x "$fakebin/tmux"
 }
 
+# Prime <file>'s .seen-* suppressor so the per-poll signal scan treats a
+# just-created or just-backdated turn-ended marker as already seen. A .turn-ended
+# marker is a wake NOTIFICATION keyed on its PAIRED status signature
+# (bin/sq-sentry.sh's signal_wake_sig), not on its own size:mtime, so that is the
+# value its marker must hold. Busy-expiry fixtures create/backdate turn-ended
+# directly (there is no real harness touching it), so without this the marker's own
+# first sighting would fire an unrelated "signal:" wake and mask the static-busy
+# assertion under test. Call again after any further touch/set_mtime on the same
+# file or after any append to the paired status log.
 prime_turnend_seen() {  # <file>
-  local f=$1 base
-  base=$(basename "$f" | tr '.' '_')
-  printf '%s' "$(seen_sig "$f")" > "$(dirname "$f")/.seen-$base"
+  local f=$1 dir task status sig
+  dir=$(dirname "$f")
+  task=$(basename "$f"); task=${task%.turn-ended}
+  status="$dir/$task.status"
+  if [ -e "$status" ]; then sig=$(seen_sig "$status"); else sig=absent; fi
+  printf '%s' "$sig" > "$dir/.seen-$(basename "$f" | tr '.' '_')"
 }
 
 record_pi_busy() {  # <state-dir> <id>
@@ -699,6 +704,61 @@ test_turn_ended_not_working_surfaced() {
   SQUAD_STATE_OVERRIDE="$state" "$DRAIN" > "$drain_out" 2>/dev/null || fail "drain after the surfaced turn-end failed"
   grep "$(printf '\tsignal\t')" "$drain_out" | grep -F "$state/task.turn-ended" >/dev/null || fail "surfaced turn-end was not queued"
   pass "a bare turn-end whose crew is not provably working is surfaced (the swallowed-finish fix)"
+}
+
+# --- repeated turn-end touches of one unchanged status state wake ONCE ---------
+# The 2026-11-26 storm: after a delivery was already reported done, a worker looping
+# in the drill CI monitor touched state/<id>.turn-ended every 30-50s for hours, and
+# every touch woke Squad for a turn with nothing to do. A .turn-ended marker is a
+# wake NOTIFICATION, not state: it is keyed on its PAIRED status signature, so one
+# unchanged status state is one wake no matter how many touches land, while a real
+# status change still wakes once, promptly.
+
+test_turn_ended_one_wake_per_status_state() {
+  local dir state fakebin out pid
+  dir=$(make_case turn-ended-pairing); state="$dir/state"; fakebin="$dir/fakebin"; out="$dir/watch.out"
+  printf 'id=task\n' > "$state/task.meta"
+  printf 'done: PR https://x/y/pull/1 checks green\n' > "$state/task.status"
+  # The delivery is finished and its pipeline is over: nothing is provably working.
+  export SQUAD_FAKE_CREW_STATE='state: done · source: run-step · released'
+  # First touch of a reported state surfaces - the swallowed-finish guard is intact.
+  : > "$state/task.turn-ended"
+  watch_bg "$state" "$fakebin" "$out"
+  pid=$!
+  wait_for_exit "$pid" 40 || fail 'sentry did not surface the first turn-end of an unreported state'
+  grep -F "$state/task.turn-ended" "$out" >/dev/null || fail 'first turn-end did not surface'
+  # Every later touch of the SAME status state is absorbed, however much its own
+  # mtime moves: that mtime is not what a turn-end notification means.
+  local i
+  for i in 1 2 3; do
+    : > "$state/task.turn-ended"
+    set_mtime "$(( $(date +%s) + i * 40 ))" "$state/task.turn-ended"
+    : > "$out"
+    watch_bg "$state" "$fakebin" "$out"
+    pid=$!
+    if wait_for_exit "$pid" 25; then
+      fail "touch $i of an unchanged status state woke Squad again: $(cat "$out")"
+    fi
+    [ ! -s "$out" ] || fail "touch $i of an unchanged status state printed a wake: $(cat "$out")"
+  done
+  # A genuine state change during the wait still wakes exactly once.
+  printf 'done: PR https://x/y/pull/1 merged\n' >> "$state/task.status"
+  : > "$state/task.turn-ended"
+  : > "$out"
+  watch_bg "$state" "$fakebin" "$out"
+  pid=$!
+  wait_for_exit "$pid" 40 || fail "a changed status state did not wake Squad: $(cat "$out")"
+  grep -F "signal: $state/task.status" "$out" >/dev/null \
+    || fail 'the changed status state surfaced without naming the status log'
+  # ... and the touch that follows it is once again the same state, so it is absorbed.
+  : > "$state/task.turn-ended"
+  : > "$out"
+  watch_bg "$state" "$fakebin" "$out"
+  pid=$!
+  if wait_for_exit "$pid" 25; then
+    fail "the touch after a surfaced change woke Squad a second time: $(cat "$out")"
+  fi
+  pass 'a repeated turn-end for one unchanged status state wakes once, and a real change wakes again'
 }
 
 # --- a turn-end whose task record is gone is dropped, not surfaced -------------
@@ -4783,6 +4843,7 @@ test_paused_signal_absorbed
 test_provably_working_signal_absorbed
 test_turn_ended_provably_working_absorbed
 test_turn_ended_not_working_surfaced
+test_turn_ended_one_wake_per_status_state
 test_orphan_turn_ended_dropped
 test_orphan_signal_dropped_inside_grace
 test_turn_ended_compaction_without_status_surfaced

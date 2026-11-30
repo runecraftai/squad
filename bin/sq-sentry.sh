@@ -1061,6 +1061,49 @@ retire_terminal_agentless_signal() {  # <signal-file>
 # A signal whose task record is gone belongs to a torn-down task that nothing
 # supervises: it is dropped with its .seen-* marker here, so a late turn-end
 # touch cannot keep waking Squad for a task that no longer exists.
+#
+# The wake signature of a .turn-ended marker is its PAIRED status signature, not
+# the marker's own size:mtime (see signal_wake_sig).
+#
+# Why: a .status file carries state - any append is news. A .turn-ended marker is
+# a wake NOTIFICATION whose only information is "a turn ended while the status log
+# read exactly this". Keying it on its own mtime makes every touch of one unchanged
+# status state a fresh wake, which is the 2026-11-26 storm: after a delivery was
+# already reported done, a worker looping in the drill CI monitor touched the
+# marker every 30-50s for hours and every touch woke Squad for a turn with nothing
+# to do. Keyed on the paired status signature, those touches describe one state and
+# produce one wake; a genuine state change (merge landing, PR closed, a failure)
+# still changes the signature and wakes once, promptly.
+signal_wake_sig() {  # <signal-file>
+  local f=$1 base task
+  base=${f##*/}
+  case "$base" in
+    *.turn-ended)
+      task=${base%.turn-ended}
+      if [ -e "$STATE/$task.status" ]; then
+        stat_sig "$STATE/$task.status"
+      else
+        printf 'absent'
+      fi
+      ;;
+    *) stat_sig "$f" ;;
+  esac
+}
+
+# Advance one signal's .seen-* suppressor after that signal was surfaced or
+# intentionally absorbed. A .status write also settles the turn-end notification
+# that belongs to the same status state: the harness turn-end hook lands right
+# after it, and with signal_wake_sig's pairing that trailing touch is the same
+# state, never a second wake.
+mark_signal_seen() {  # <seen-file> <sig> <signal-file>
+  printf '%s' "$2" > "$1"
+  case "${3##*/}" in
+    *.status)
+      printf '%s' "$2" > "$STATE/.seen-$(basename "${3%.status}.turn-ended" | tr '.' '_')"
+      ;;
+  esac
+}
+
 scan_signals() {
   local f sig sf task
   for f in "$STATE"/*.status "$STATE"/*.turn-ended; do
@@ -1070,7 +1113,7 @@ scan_signals() {
       rm -f "$sf"
       continue
     fi
-    sig=$(stat_sig "$f") || continue
+    sig=$(signal_wake_sig "$f") || continue
     [ "$sig" = "$(cat "$sf" 2>/dev/null)" ] && continue
     task=$(basename "$f"); task=${task%.*}
     if grep -q '^orca_host_workspace_id=' "$STATE/$task.meta" 2>/dev/null; then
@@ -1575,7 +1618,7 @@ EOF
       [ -n "$compaction_reason" ] && signal_compaction_mark_notified $files
       while IFS=$(printf '\t') read -r sf sig f; do
         [ -n "$sf" ] || continue
-        printf '%s' "$sig" > "$sf"
+        mark_signal_seen "$sf" "$sig" "$f"
         mark_surfaced "$f"
       done <<EOF
 $pending
@@ -1584,7 +1627,7 @@ EOF
     else
       while IFS=$(printf '\t') read -r sf sig f; do
         [ -n "$sf" ] || continue
-        printf '%s' "$sig" > "$sf"
+        mark_signal_seen "$sf" "$sig" "$f"
       done <<EOF
 $pending
 EOF
