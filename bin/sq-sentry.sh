@@ -1361,7 +1361,7 @@ event_path_switch_key() {
   if [ "$_event_cap_degraded" = 1 ] && [ -n "$old" ]; then
     case "$present" in
       *" $old "*)
-        fm_event_path_parked_write "$STATE" "$old" "$_event_cap_fails" "$_event_cap_since" "$_event_cap_reason"
+        fm_event_path_parked_write "$STATE" "$old" "$_event_cap_degraded_fails" "$_event_cap_since" "$_event_cap_reason"
         printf 'sentry: event path %s stays DEGRADED - its push windows remain while %s is the push target\n' \
           "$old" "$new" >&2
         event_path_clear

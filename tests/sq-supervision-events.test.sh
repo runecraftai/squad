@@ -1010,6 +1010,34 @@ grep -q 'herdr:default' "$TMP/ev.err" || fail "the closing line must name the ke
 [ -z "$(run_guard)" ] || fail "a closed parked key must leave the guard surface silent: '$(run_guard)'"
 pass "event_wait_or_sleep: a degraded key stays DEGRADED on the guard while its windows remain after a push-target move, and closes loudly once they are gone"
 
+# --- case 11b: a parked degradation keeps the count that crossed the threshold
+
+reset_state
+record_live_sentry || fail "could not record a live sentry for the parked-count case"
+EVENT_CAP_FAIL_MAX=3
+EVENT_CAP_RETRY_BASE_SECS=60
+EVENT_CAP_RETRY_MAX_SECS=60
+PARKED_FILE="$STATE_DIR/.event-path-parked"
+fm_write_meta "$STATE_DIR/tk52.meta" "window=default:wG:pQ" "backend=herdr" "kind=strike"
+fm_event_path_record_write "$STATE_DIR" herdr 3 "daemon socket refused" "$(date +%s)"
+fm_event_path_confirmed_write "$STATE_DIR" herdr:default
+restart_sentry_memory
+: > "$TMP/ev.err"
+event_path_restore 2>> "$TMP/ev.err"
+# shellcheck disable=SC2329 # Runtime overrides called by the isolated sentry.
+fm_backend_events_capable() { return 0; }
+# shellcheck disable=SC2329 # Runtime overrides called by the isolated sentry.
+fm_backend_wait_transition() {
+  if [ "$1" = herdr ]; then printf 'herdr socket refused\n' >&2; return 2; fi
+  return 1
+}
+run_events "$TMP/ev.err" 1
+fm_write_meta "$STATE_DIR/tk50.meta" "window=owned:w1" "backend=tuios" "kind=strike"
+event_wait_or_sleep 2>> "$TMP/ev.err"
+[ -e "$PARKED_FILE" ] && grep -q '^herdr:default|3|' "$PARKED_FILE" \
+  || fail "a parked degradation must keep the threshold count, not the running count: $(cat "$PARKED_FILE" 2>/dev/null || echo 'no parked record')"
+pass "event_wait_or_sleep: a parked degradation keeps the count that crossed the threshold after a passed re-probe"
+
 # --- case 14: a restart keys the inherited degradation by the record's backend
 
 reset_state
