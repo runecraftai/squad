@@ -65,6 +65,23 @@ wait_numeric_file() {
   return 1
 }
 
+# Wait up to <limit> 0.1s ticks for <file> to hold a static busy claim
+# (busy:<hash> or busy-afk:<hash>). Returns 0 once it does, 1 if <pid> exits
+# first, and 2 when the budget runs out while the sentry is still alive.
+wait_for_busy_claim() {
+  local file=$1 pid=$2 limit=${3:-30} i=0 value
+  while [ "$i" -lt "$limit" ]; do
+    value=$(cat "$file" 2>/dev/null || true)
+    case "$value" in
+      busy:*|busy-afk:*) return 0 ;;
+    esac
+    is_live_non_zombie "$pid" || return 1
+    sleep 0.1
+    i=$((i + 1))
+  done
+  return 2
+}
+
 # Portable mtime in epoch seconds. Platform-detected, never the `stat -f || stat -c`
 # fallback (which writes a partial filesystem dump on Linux; see sq-sentry.sh).
 file_mtime() {
@@ -2888,7 +2905,12 @@ test_busy_static_to_idle_surfaces_without_busy_timer_delay() {
     if [ "$mode" = afk ]; then
       wait_for_exit "$pid" 60 || { reap "$pid"; fail "busy AFK control did not hand off"; }
     else
-      wait_live "$pid" 40 || { reap "$pid"; fail "busy control exited before going idle: $(cat "$out")"; }
+      # Wait on the claim itself, not a fixed budget: the sentry records it on the
+      # second identical poll, and a loaded runner can take longer than any fixed
+      # sleep to reach that. Only a sentry that exits first is a failure here; a
+      # budget that runs out falls through to the tracking check below.
+      wait_for_busy_claim "$state/.stale-$key" "$pid" 300
+      [ "$?" -ne 1 ] || { reap "$pid"; fail "busy control exited before going idle: $(cat "$out")"; }
     fi
     case "$(cat "$state/.stale-$key" 2>/dev/null || true)" in
       busy:*|busy-afk:*) ;;
