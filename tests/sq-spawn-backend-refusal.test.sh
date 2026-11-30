@@ -382,31 +382,27 @@ test_refusal_record_clears_when_the_configured_backend_serves_again() {
   pass 'a refusal record clears when the configured backend serves the next dispatch'
 }
 
-# Clause (b), preflight: a refusal before the endpoint window (here the configured
-# backend is not a backend this build can run) is as durable as an endpoint
-# refusal. It must write the record and leave no capture file in TMPDIR, and a
-# hand-passed --backend tmux must still be refused with tmux never invoked.
-test_preflight_refusal_is_recorded_and_leaves_no_capture() {
+# Clause (b), preflight: an unservable configured value (here config/backend names
+# a backend this build does not know) is operator misconfiguration, not a backend
+# refusal. It stops the dispatch loudly, writes no refusal record, leaves no
+# capture file in TMPDIR, and never invokes another backend. Nothing is stamped
+# with it, so no later dispatch is locked out by a misconfigured name.
+test_unservable_configured_backend_is_misconfiguration_not_a_refusal() {
   local rec id out status leftovers
-  id=backend-preflight-refusal
-  rec=$(make_case preflight-refusal "$id" '')
+  id=backend-preflight-misconfig
+  rec=$(make_case preflight-misconfig "$id" '1 2 3')
   read_case "$rec"
   printf 'nosuchbackend\n' > "$HOME_DIR/config/backend"
 
   out=$(run_spawn "$id" 1 0)
   status=$?
   [ "$status" -ne 0 ] || fail "an unsupported configured backend must stop the dispatch: $out"
-  assert_present "$HOME_DIR/state/.backend-refusal" 'a preflight refusal must leave a durable record'
-  assert_grep 'backend=nosuchbackend' "$HOME_DIR/state/.backend-refusal" \
-    'the preflight record must name the refusing backend'
+  assert_contains "$out" "unknown backend 'nosuchbackend'" 'an unservable config/backend must report operator misconfiguration'
+  assert_absent "$HOME_DIR/state/.backend-refusal" 'an unservable config/backend must not be recorded as a backend refusal'
   leftovers=("$CASE_DIR"/tmp/sq-spawn-backend.*)
-  [ ! -e "${leftovers[0]}" ] || fail 'a preflight refusal must not leave its capture file behind'
-
-  out=$(run_spawn "$id" 1 0 --backend tmux)
-  status=$?
-  [ "$status" -ne 0 ] || fail 'a divergent backend must be refused while the preflight refusal stands'
-  [ "$(tmux_invocations)" = 0 ] || fail 'the substituting backend must never be invoked after a preflight refusal'
-  pass 'a preflight refusal records the backend, leaves no capture file and blocks a substitute'
+  [ ! -e "${leftovers[0]}" ] || fail 'a preflight misconfiguration must not leave its capture file behind'
+  [ "$(tmux_invocations)" = 0 ] || fail 'an unservable config/backend must never invoke another backend'
+  pass 'an unservable config/backend stops the dispatch without a refusal record or capture file'
 }
 
 # Clause (b), capture failure: when no capture file can be created (TMPDIR is
@@ -861,12 +857,104 @@ test_contended_allocation_queue_records_no_refusal() {
   pass 'contention on the allocation queue stops the dispatch without recording a backend refusal'
 }
 
+# Selection rule, explicit configuration: an environment-selected refusal is
+# cleared by an explicit config/backend naming another backend - a configuration
+# change, not an environment one. A bare SQUAD_BACKEND change before that leaves
+# the record standing, so the environment alone never ends it.
+test_env_selected_refusal_is_cleared_by_an_explicit_config_change() {
+  local rec id out status
+  id=backend-env-config-change
+  rec=$(make_case env-config-change "$id" '1 2 3')
+  read_case "$rec"
+  rm -f "$HOME_DIR/config/backend"
+
+  out=$(RUN_SQUAD_BACKEND=tuios run_spawn "$id" 1 0)
+  status=$?
+  [ "$status" -ne 0 ] || fail "an environment-selected tuios must stop the dispatch when it refuses: $out"
+  assert_grep 'source=env' "$HOME_DIR/state/.backend-refusal" 'the refusal must be stamped as selected by the environment'
+
+  out=$(RUN_SQUAD_BACKEND=tmux run_spawn "$id" 1 0)
+  status=$?
+  [ "$status" -ne 0 ] || fail "a bare SQUAD_BACKEND change must not let tmux take the mission: $out"
+  assert_present "$HOME_DIR/state/.backend-refusal" 'a bare SQUAD_BACKEND change must leave the environment refusal standing'
+  [ "$(tmux_invocations)" = 0 ] || fail 'a bare SQUAD_BACKEND change must never invoke the substitute'
+
+  printf 'tmux\n' > "$HOME_DIR/config/backend"
+  out=$(run_spawn "$id" 1 0)
+  status=$?
+  expect_code 0 "$status" "an explicit config/backend naming tmux must clear the record and spawn: $out"
+  assert_contains "$out" "config/backend changed from 'unset' to 'tmux'" 'the configuration change must be announced'
+  assert_absent "$HOME_DIR/state/.backend-refusal" 'an explicit config/backend change must clear an environment-stamped record'
+  pass 'an environment-stamped refusal is cleared by an explicit config change but never by a bare environment change'
+}
+
+# Relaunch exemption: the refusal is for tuios, but the existing task already
+# lives on tmux. Relaunching it on tmux recovers work where it is and must
+# proceed. A NEW dispatch on tmux is still refused while the record stands.
+test_relaunch_on_its_recorded_backend_proceeds_while_another_refusal_stands() {
+  local rec id other out status
+  id=backend-relaunch-exempt
+  other=backend-relaunch-exempt-new
+  rec=$(make_case relaunch-exempt "$id" '')
+  read_case "$rec"
+  rm -f "$HOME_DIR/config/backend"
+
+  out=$(run_spawn "$id" 1 0 --backend tmux)
+  status=$?
+  expect_code 0 "$status" "the task must first spawn on tmux: $out"
+  assert_present "$HOME_DIR/state/$id.meta" 'the task must have a task record on tmux'
+
+  mkdir -p "$HOME_DIR/data/$other"
+  printf 'brief for %s\necho done >> %s.status\n' "$other" "$other" > "$HOME_DIR/data/$other/brief.md"
+  printf 'tuios\n' > "$HOME_DIR/config/backend"
+  printf '1 2 3\n' > "$CASE_DIR/held"
+  out=$(run_spawn "$other" 1 0)
+  status=$?
+  [ "$status" -ne 0 ] || fail "the tuios dispatch must be refused to set the record: $out"
+  assert_grep 'backend=tuios' "$HOME_DIR/state/.backend-refusal" 'a tuios refusal must stand for the relaunch test'
+
+  out=$(run_spawn "$id" 1 0 --backend tmux)
+  status=$?
+  assert_not_contains "$out" 'refusing to spawn on backend=tmux' 'a relaunch on the task recorded backend must not be refused by another backend refusal'
+  expect_code 0 "$status" "a relaunch on the task recorded backend must proceed: $out"
+
+  out=$(run_spawn "$other" 1 0 --backend tmux)
+  status=$?
+  [ "$status" -ne 0 ] || fail "a new dispatch on tmux must stay refused while the tuios refusal stands: $out"
+  assert_contains "$out" 'refusing to spawn on backend=tmux' 'a new dispatch on another backend must be refused'
+  assert_absent "$HOME_DIR/state/$other.meta" 'a refused new dispatch must publish no task record'
+  pass 'a relaunch on its own recorded backend proceeds while another backend refusal stands, and new dispatches stay refused'
+}
+
+# Notice wording: an explicit --backend is a per-task override, while a divergence
+# that came only from SQUAD_BACKEND is named as the environment override it is.
+test_divergence_notice_names_its_source() {
+  local rec id out status
+  id=backend-notice-source
+  rec=$(make_case notice-source "$id" '')
+  read_case "$rec"
+
+  out=$(RUN_SQUAD_BACKEND=tmux run_spawn "$id" 1 0)
+  status=$?
+  expect_code 0 "$status" "an environment override must still spawn: $out"
+  assert_contains "$out" 'this is an environment override (SQUAD_BACKEND)' 'an SQUAD_BACKEND divergence must be named as the environment override'
+  assert_not_contains "$out" 'this is a per-task override' 'an SQUAD_BACKEND divergence must not be called a per-task override'
+
+  rec=$(make_case notice-source-flag "$id-flag" '')
+  read_case "$rec"
+  out=$(run_spawn "$id-flag" 1 0 --backend tmux)
+  status=$?
+  expect_code 0 "$status" "a per-task backend must still spawn: $out"
+  assert_contains "$out" 'this is a per-task override (--backend)' 'an explicit --backend must be named as the per-task override'
+  pass 'the divergence notice names an environment override and a per-task --backend by their sources'
+}
+
 test_refused_configured_backend_is_recorded
 test_divergent_backend_is_refused_while_the_refusal_stands
 test_divergence_without_a_refusal_is_recorded_not_silent
 test_held_workspace_waits_in_the_configured_backend
 test_refusal_record_clears_when_the_configured_backend_serves_again
-test_preflight_refusal_is_recorded_and_leaves_no_capture
+test_unservable_configured_backend_is_misconfiguration_not_a_refusal
 test_refusal_is_recorded_even_when_no_capture_file_can_be_created
 test_task_owned_endpoint_failure_is_not_recorded_as_a_refusal
 test_env_override_is_refused_while_the_configured_refusal_stands
@@ -884,5 +972,8 @@ test_contended_allocation_queue_records_no_refusal
 test_dispatch_queued_behind_a_long_head_keeps_its_turn
 test_new_window_refusal_with_status_3_is_recorded
 test_unknown_env_backend_is_rejected_without_a_record
+test_env_selected_refusal_is_cleared_by_an_explicit_config_change
+test_relaunch_on_its_recorded_backend_proceeds_while_another_refusal_stands
+test_divergence_notice_names_its_source
 
 echo "# all sq-spawn-backend-refusal tests passed"

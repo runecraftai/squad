@@ -847,22 +847,39 @@ spawn_backend_refusal_settle() {  # <exit-status>
 }
 
 # spawn_backend_refusal_guard: a refused backend stays refused until it succeeds,
-# so nothing can quietly take its place. A record that config/backend selected
-# also ends when config/backend stops naming it, and that change is announced. A
-# record that only SQUAD_BACKEND selected is never ended by an environment change.
-# A per-task or one-launch override never ends a refusal either.
+# so nothing can quietly take its place. A configuration change ends the record
+# and is announced: config/backend set to another known backend, or removed while
+# the record was stamped config. An environment value never ends a record, so a
+# bare SQUAD_BACKEND change leaves an env-stamped refusal standing. A relaunch of
+# an existing task already on the backend this dispatch resolves to is exempt,
+# since it recovers work that lives there rather than moving the mission.
 spawn_backend_refusal_guard() {
-  local recorded reason next source current clears
+  local recorded reason next source current refused_config changed clears meta
   recorded=$(fm_backend_refusal_field backend)
   [ -n "$recorded" ] || return 0
   source=$(fm_backend_refusal_field source)
+  refused_config=$(fm_backend_refusal_field config)
   current=$(fm_backend_base_configured)
-  if [ "$source" = config ] && [ "$current" != "$recorded" ]; then
+  changed=0
+  if [ -n "$current" ]; then
+    if fm_backend_is_known "$current" && [ "$current" != "$refused_config" ] && [ "$current" != "$recorded" ]; then
+      changed=1
+    fi
+  elif [ "$source" = config ]; then
+    changed=1
+  fi
+  if [ "$changed" = 1 ]; then
     fm_backend_refusal_clear
-    echo "NOTICE: cleared the $recorded refusal: config/backend changed from '$recorded' to '${current:-unset}', which no longer selects $recorded" >&2
+    echo "NOTICE: cleared the $recorded refusal: config/backend changed from '${refused_config:-unset}' to '${current:-unset}'" >&2
     return 0
   fi
   [ "$BACKEND" != "$recorded" ] || return 0
+  if fm_task_id_creation_valid "${POS[0]:-}"; then
+    meta="$STATE/${POS[0]}.meta"
+    if [ -f "$meta" ] && [ "$(fm_backend_of_meta "$meta")" = "$BACKEND" ]; then
+      return 0
+    fi
+  fi
   reason=$(fm_backend_refusal_reasons)
   next=$(fm_backend_refusal_field next_action)
   clears="a $recorded spawn succeeds"
@@ -903,7 +920,11 @@ fi
 # exact task, and it is never silent: the notice names both backends and the
 # task's record carries the divergence, so the unit's own state shows it.
 if [ -n "$BACKEND_DIVERGED_FROM" ]; then
-  echo "NOTICE: backend=$BACKEND diverges from the configured backend=$BACKEND_DIVERGED_FROM; this is a per-task override, legal only under current authority for this exact task, and the divergence is recorded with the task" >&2
+  if [ "$BACKEND_SET" -eq 1 ]; then
+    echo "NOTICE: backend=$BACKEND diverges from the configured backend=$BACKEND_DIVERGED_FROM; this is a per-task override (--backend), legal only under current authority for this exact task, and the divergence is recorded with the task" >&2
+  else
+    echo "NOTICE: backend=$BACKEND diverges from the configured backend=$BACKEND_DIVERGED_FROM; this is an environment override (SQUAD_BACKEND), not a per-task override, and the divergence is recorded with the task" >&2
+  fi
 fi
 spawn_backend_refusal_capture_begin
 fm_backend_validate_spawn "$BACKEND" || spawn_backend_preflight_exit $?
