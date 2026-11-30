@@ -766,6 +766,10 @@ chmod +x "$HERDR_READER_STUB"
 export SQUAD_BACKEND_HERDR_EVENT_READER="$HERDR_READER_STUB"
 # shellcheck disable=SC2329 # Runtime overrides called by the isolated sentry.
 fm_backend_events_capable() { return 0; }
+# The herdr CLI is not needed to exercise the reader's own failure reason; stub
+# the herdr capability probe so this case does not depend on herdr being installed.
+# shellcheck disable=SC2329 # Runtime overrides called by the isolated sentry.
+fm_backend_herdr_events_capable() { return 0; }
 # shellcheck disable=SC2329 # Runtime overrides called by the isolated sentry.
 fm_backend_herdr_socket_path() { printf '%s\n' "$TMP/herdr.sock"; }
 # shellcheck disable=SC2329 # Runtime overrides called by the isolated sentry.
@@ -787,7 +791,7 @@ case "$guard_out" in
   *) fail "the guard line must carry the herdr reader's own reason: '$guard_out'" ;;
 esac
 unset SQUAD_BACKEND_HERDR_EVENT_READER
-unset -f fm_backend_herdr_socket_path
+unset -f fm_backend_herdr_socket_path fm_backend_herdr_events_capable
 pass "herdr reader: the reader's own stderr reaches the caller and the recorded degradation reason"
 
 # --- case 14: the TUIOS reader's own stderr reaches the record and the guard -
