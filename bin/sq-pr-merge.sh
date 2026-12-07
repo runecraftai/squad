@@ -21,6 +21,12 @@
 # (SQUAD_TEARDOWN_BIN overrides it). That teardown is best effort: its refusal is
 # reported as a warning and never changes the merge's success, because a sq-gh
 # return is only authoritative once GitHub reports the pull request MERGED.
+# Inside a TUIOS pane it also reports itself over the Program Status Protocol:
+# `working` once when the merge attempt starts, then exactly one terminal `done`
+# or `error` when it ends, carrying the task id, so the daemon's rail, pane title,
+# and Inbox show a merge the commander is waiting on. bin/sq-progstatus-lib.sh's
+# header owns that report's grammar, limits, and silence-only failure mode, and a
+# report never changes a merge outcome or exit code.
 # Usage: sq-pr-merge.sh <task-id> <pr-url> [-- <extra sq-gh pr merge args>]
 set -eu
 

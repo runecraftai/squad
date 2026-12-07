@@ -147,6 +147,12 @@ One delegation is enough after that: a pane that already holds `respond` can pas
 When a send is refused for this missing grant, `bin/sq-send.sh` prints that same `person command:` line for the pane that must hold it, and keeps only the provider's refusal sentence instead of forwarding its `set-pane-grants` remediation advice, which Squad's guard refuses.
 It recognises that refusal from the daemon's own sentence or its structured error code, so any other refusal keeps its full diagnostic and gets no grant hint.
 
+## Program status for Squad's own operations
+
+TUIOS knows the state of the agent panes it runs, but it knows nothing about Squad's own long operations, which run in the primary pane.
+`bin/sq-teardown.sh` and `bin/sq-pr-merge.sh` therefore report themselves over the Program Status Protocol (OSC 7501): `working` once when the operation starts, then exactly one terminal state - `done`, or `error` when the operation failed or never finished - carrying the task id and a one-line message, which the daemon shows in the rail, the pane title, and the Inbox.
+`bin/sq-progstatus-lib.sh`'s header owns that report's grammar, its keys and size limits, and its silence-only failure mode: nothing is written outside a TUIOS pane or without a writable `/dev/tty`, an over-limit report is dropped whole, and no operation ever fails, slows down, or changes its exit code because of a report.
+
 ## Restart recovery
 
 A daemon restart destroys every running program. The restored session keeps its names and window ids but runs a fresh shell in every pane, and the daemon's own boot id changes. The adapter records `tuios_boot_id=` with the task metadata at spawn.

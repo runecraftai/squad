@@ -4,6 +4,12 @@
 # clear volatile state, refresh/prune the project's clone for PR-based ship
 # tasks, then print a backlog-refresh reminder for ship and recon teardowns
 # (an XO teardown prints none, since XOs are not backlog items).
+# Inside a TUIOS pane it also reports itself over the Program Status Protocol:
+# `working` once when the teardown starts, then exactly one terminal `done` or
+# `error` when it ends, carrying the task id, so the daemon's rail, pane title,
+# and Inbox show a teardown the commander is waiting on. bin/sq-progstatus-lib.sh's
+# header owns that report's grammar, limits, and silence-only failure mode, and a
+# report never changes a teardown outcome or exit code.
 # REFUSES if the worktree holds work that has not LANDED, because cleanup
 # hard-resets/removes the worktree and kills its processes. Work has landed when it is
 # reachable from any remote-tracking branch (a fork counts as a remote, so

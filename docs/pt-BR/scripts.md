@@ -127,6 +127,7 @@ Fora do toolbelt, o alvo manual `make mutation` do pacote drill roda gremlins so
 | `sq-pane-grants.sh`      | Mostrar, conceder ou verificar o único grant de painel TUIOS que a supervisão precisa, com o comando de pessoa pronto para colar |
 | `sq-busy-lib.sh`         | Único dono do contrato semântico de busy-state: vereditos, atribuição de fonte e fontes por harness |
 | `sq-busy-event.sh`       | O único escritor do registro semântico de busy-state de uma tarefa; arma uma encarnação e aplica eventos de ciclo de vida |
+| `sq-progstatus-lib.sh`   | Emitir um relatório do Program Status Protocol do TUIOS para as próprias operações longas do Squad, apenas em `/dev/tty` e silencioso em qualquer falha |
 | `sq-tmux-lib.sh`         | Primitivas compartilhadas de pane tmux para captura de composer, submit verificado e checagem de ocupação no submit |
 | `sq-peek.sh`             | Imprimir uma cauda limitada de um endpoint de operador                                          |
 | `sq-check-register.sh`   | Vincular uma checagem customizada intencional de sentinela aos bytes atuais dela                       |
