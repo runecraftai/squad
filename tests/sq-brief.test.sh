@@ -1176,6 +1176,46 @@ test_frontend_acceptance_reaches_strike_and_recon_briefs() {
   pass "sq-brief: strike and recon briefs carry frontend acceptance, the XO charter does not"
 }
 
+assert_tuios_agent_scope() {
+  local brief="$1" label="$2" count section line_rules line_scope
+  local scope="The installed \`tuios\` skill describes what your pane can do"
+  assert_present "$brief" "$label brief was not scaffolded"
+  count=$(grep -cF "$scope" "$brief")
+  [ "$count" -eq 1 ] || fail "$label brief must carry the pane-control scope exactly once (found $count)"
+  line_rules=$(grep -nxF "# Rules" "$brief" | head -1 | cut -d: -f1)
+  line_scope=$(grep -nF "$scope" "$brief" | head -1 | cut -d: -f1)
+  [ "$line_rules" -lt "$line_scope" ] || fail "$label brief must place the pane-control scope inside its rules"
+  section=$(awk '/^# Rules$/ { on=1; next } on && /^# / { exit } on' "$brief")
+  for required in \
+    "does not authorize you to type into" \
+    "message Squad or another operator directly" \
+    "answer a pane prompt" \
+    "\`bin/sq-send.sh\`" \
+    "the status protocol"; do
+    assert_contains "$section" "$required" "$label pane-control scope must name: $required"
+  done
+}
+
+# The installed tuios skill widens what an operator's own pane can do, not who
+# may type into whose pane, so both generated brief variants must say so.
+test_tuios_agent_scope_reaches_strike_and_recon_briefs() {
+  local home mode
+  home="$TMP_ROOT/tuios-scope-home"
+  mkdir -p "$home/data"
+
+  for mode in drill direct-PR local-only; do
+    SQUAD_BASE="$home" "$ROOT/bin/sq-brief.sh" "brief-tuios-$mode" some-proj --mode "$mode" --no-playbook "test fixture: no execution playbook applies" >/dev/null 2>&1 \
+      || fail "sq-brief.sh $mode strike scaffold exited non-zero"
+    assert_tuios_agent_scope "$home/data/brief-tuios-$mode/brief.md" "$mode strike"
+  done
+
+  SQUAD_BASE="$home" "$ROOT/bin/sq-brief.sh" brief-tuios-recon some-proj --recon --no-playbook "test fixture: no execution playbook applies" >/dev/null 2>&1 \
+    || fail "sq-brief.sh recon scaffold exited non-zero"
+  assert_tuios_agent_scope "$home/data/brief-tuios-recon/brief.md" "recon"
+
+  pass "sq-brief: strike and recon briefs carry the pane-control scope of the tuios skill"
+}
+
 # Status instruction enforcement: every scaffold must include the status
 # reporting instruction. The validation catches any future heredoc that
 # omits the >> ...status pattern. assert_grep uses -F (fixed string), so
@@ -1556,6 +1596,7 @@ test_scout_and_XO_load_decision_hold_policy
 test_scout_and_XO_scaffold
 test_operator_guard_leads_strike_and_recon_briefs
 test_frontend_acceptance_reaches_strike_and_recon_briefs
+test_tuios_agent_scope_reaches_strike_and_recon_briefs
 test_status_instruction_is_present_in_all_scaffolds
 test_ambiguity_rule_stops_coding_and_asks
 test_repo_squad_guard_and_recon_action_line

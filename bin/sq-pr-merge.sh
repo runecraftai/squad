@@ -21,6 +21,12 @@
 # (SQUAD_TEARDOWN_BIN overrides it). That teardown is best effort: its refusal is
 # reported as a warning and never changes the merge's success, because a sq-gh
 # return is only authoritative once GitHub reports the pull request MERGED.
+# Inside a TUIOS pane it also reports itself over the Program Status Protocol:
+# `working` once when the merge attempt starts, then exactly one terminal `done`
+# or `error` when it ends, carrying the task id, so the daemon's rail, pane title,
+# and Inbox show a merge the commander is waiting on. bin/sq-progstatus-lib.sh's
+# header owns that report's grammar, limits, and silence-only failure mode, and a
+# report never changes a merge outcome or exit code.
 # Usage: sq-pr-merge.sh <task-id> <pr-url> [-- <extra sq-gh pr merge args>]
 set -eu
 
@@ -34,6 +40,8 @@ TEARDOWN_BIN="${SQUAD_TEARDOWN_BIN:-$SCRIPT_DIR/sq-teardown.sh}"
 . "$SCRIPT_DIR/sq-pr-lib.sh"
 # shellcheck source=bin/sq-durable-custody.sh
 . "$SCRIPT_DIR/sq-durable-custody.sh"
+# shellcheck source=bin/sq-progstatus-lib.sh
+. "$SCRIPT_DIR/sq-progstatus-lib.sh"
 
 if [ "$#" -lt 2 ]; then
   echo "error: invalid PR merge request" >&2
@@ -56,6 +64,34 @@ PR_OWNER=$SQUAD_PR_OWNER
 PR_REPO=$SQUAD_PR_REPO
 PR_NUMBER=$SQUAD_PR_NUMBER
 shift 2
+
+# TUIOS knows the state of the agent panes it runs but nothing about this merge,
+# so the pane's program status record reports it: `working` once when the merge
+# attempt starts, then exactly one terminal state, and never per inner step. One
+# EXIT trap covers every success and refusal path, and reporting is silent on
+# failure, so it never changes a merge outcome or exit code.
+# A merge the shell never finished - interrupted by a signal, for example - exits
+# the trap zero without having completed, so completion is recorded explicitly and
+# such a run reports error, never done.
+PROGSTATUS_TERMINAL_REPORTED=0
+PR_MERGE_COMPLETED=0
+pr_merge_finish() {  # <exit code>
+  local rc=$1
+  set +eu
+  if [ "$PROGSTATUS_TERMINAL_REPORTED" -eq 0 ]; then
+    PROGSTATUS_TERMINAL_REPORTED=1
+    if [ "$rc" -ne 0 ]; then
+      fm_progstatus error sq-pr-merge "PR #$PR_NUMBER merge failed (exit $rc)" --id "$ID"
+    elif [ "$PR_MERGE_COMPLETED" -eq 1 ]; then
+      fm_progstatus 'done' sq-pr-merge "PR #$PR_NUMBER merged" --id "$ID"
+    else
+      fm_progstatus error sq-pr-merge "PR #$PR_NUMBER merge interrupted" --id "$ID"
+    fi
+  fi
+  exit "$rc"
+}
+trap 'pr_merge_finish "$?"' EXIT
+fm_progstatus working sq-pr-merge "merging PR #$PR_NUMBER" --id "$ID"
 [ "${1:-}" = "--" ] && shift
 
 caller_has_merge_method() {
@@ -150,3 +186,4 @@ grep -qxF "pr=$URL" "$META" || {
 if ! SQUAD_BASE="$SQUAD_BASE" SQUAD_STATE_OVERRIDE="$STATE" "$TEARDOWN_BIN" "$ID"; then
   echo "warning: task $ID: the PR merge landed but teardown refused; the landing stands, so rerun bin/sq-teardown.sh $ID once the refusal is resolved" >&2
 fi
+PR_MERGE_COMPLETED=1

@@ -129,6 +129,7 @@ Outside the toolbelt, the drill package's manual `make mutation` target runs gre
 | `sq-pane-grants.sh`      | Show, grant, or verify the one TUIOS pane grant supervision needs, with the copy-paste person command |
 | `sq-busy-lib.sh`         | Single owner of the semantic busy-state contract: verdicts, source attribution, and per-harness sources |
 | `sq-busy-event.sh`       | The only writer of a task's semantic busy-state record; arms an incarnation and applies lifecycle events |
+| `sq-progstatus-lib.sh`   | Emit one TUIOS Program Status Protocol report for Squad's own long operations, to `/dev/tty` only and silent on every failure |
 | `sq-tmux-lib.sh`         | Shared tmux pane primitives for composer capture, verified submit, and the submit-time busy check |
 | `sq-peek.sh`             | Print a bounded tail of an operator endpoint                                          |
 | `sq-check-register.sh`   | Bind an intentional custom sentry check to its current bytes                       |
