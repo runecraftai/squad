@@ -712,6 +712,14 @@ Visual equivalence never replaces a functional or accessibility criterion: match
 EOF
 FRONTEND_ACCEPTANCE=${FRONTEND_ACCEPTANCE%$'\n'}
 
+# The pane-control scope of the installed tuios skill, emitted into both variants
+# as extra rule 8 so that boundary has one owner.
+IFS= read -r -d '' TUIOS_AGENT_SCOPE <<EOF || true
+8. The installed \`tuios\` skill describes what your pane can do; it does not authorize you to type into
+   another pane, to message Squad or another operator directly, or to answer a pane prompt.
+   Steering, decisions and status keep flowing through \`bin/sq-send.sh\` and the status protocol.
+EOF
+
 if [ "$KIND" = recon ]; then
 cat > "$BRIEF" <<EOF
 You are an operator: an autonomous worker agent managed by Squad. Work on your own; do not wait for a human.
@@ -752,6 +760,7 @@ The report is the only thing that survives, so anything worth keeping must be in
 7. Never stop, restart, or update the shared \`drill\` daemon - it is one instance serving
    every lane/base, so restarting it kills other lanes' in-flight pipeline runs. On ANY drill
    daemon error, append \`blocked: {the daemon error}\` and stop; only Squad manages the daemon.
+$TUIOS_AGENT_SCOPE
 
 $FRONTEND_ACCEPTANCE
 
@@ -896,6 +905,7 @@ $RULE1
 7. Never stop, restart, or update the shared \`drill\` daemon - it is one instance serving
    every lane/base, so restarting it kills other lanes' in-flight pipeline runs. On ANY drill
    daemon error, append \`blocked: {the daemon error}\` and stop; only Squad manages the daemon.
+$TUIOS_AGENT_SCOPE
 
 $FRONTEND_ACCEPTANCE
 

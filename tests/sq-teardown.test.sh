@@ -52,6 +52,7 @@
 #   (o) sq-pr-check rerun after HEAD moved                      -> no stale pr_head
 #   (p) sq-pr-check when local HEAD lags                        -> record remote PR head
 #   (q) drill + NO pr= recorded, PR discovered by branch  -> ALLOW  (yolo/no-CI merge)
+#   (r) landed teardown on a real terminal                 -> working, then one done
 #
 # Also covers backlog teardown-lock-race: a git index.lock left in the worktree by a
 # killed crew process (bin/sq-teardown.sh's teardown_fob_return).
@@ -566,6 +567,38 @@ run_teardown() {
     "$TEARDOWN" task-x1 "$@"
 }
 
+# run_teardown_pty <case-dir> [args...]: the same teardown, but on a real
+# controlling terminal, which is the only channel the TUIOS program status
+# helper writes to. The teardown's own stdout and stderr go to files so the
+# terminal carries nothing but that helper's sequences. Prints what the terminal
+# received.
+run_teardown_pty() {
+  local case_dir=$1; shift
+  local driver="$case_dir/teardown-pty-driver.sh" quoted
+  {
+    printf '#!/usr/bin/env bash\n'
+    printf 'export SQUAD_ROOT_OVERRIDE=%q\n' "$ROOT"
+    printf 'export SQUAD_STATE_OVERRIDE=%q\n' "$case_dir/state"
+    printf 'export SQUAD_DATA_OVERRIDE=%q\n' "$case_dir/data"
+    printf 'export SQUAD_CONFIG_OVERRIDE=%q\n' "$case_dir/config"
+    printf 'export PATH=%q\n' "$case_dir/fakebin:${SQUAD_TEARDOWN_TEST_PATH:-$PATH}"
+    printf 'export TUIOS_SESSION=squad\n'
+    printf 'exec >%q 2>%q\n' "$case_dir/pty-stdout" "$case_dir/pty-stderr"
+    printf 'exec %q task-x1' "$TEARDOWN"
+    printf ' %q' "$@"
+    printf '\n'
+  } > "$driver"
+  chmod +x "$driver"
+  if script -qec true /dev/null >/dev/null 2>&1; then
+    quoted=$(printf '%q ' bash "$driver")
+    script -qec "$quoted" /dev/null
+  elif script -q /dev/null true >/dev/null 2>&1; then
+    script -q /dev/null bash "$driver"
+  else
+    return 127
+  fi
+}
+
 # Build the teardown test's executable search path without lsof, regardless of
 # whether the host installs it in /usr/bin, /usr/sbin, or a package-manager bin.
 make_path_without_lsof() {  # <case-dir>
@@ -594,6 +627,26 @@ test_local_only_fork_remote_allows() {
   expect_code 0 "$rc" "fork-allow: teardown should succeed when HEAD is on a fork remote"
   ! grep -q REFUSED "$case_dir/stderr" || fail "fork-allow: teardown printed a REFUSED line"
   pass "local-only worktree with HEAD on a fork remote is torn down (fix holds)"
+}
+
+test_teardown_reports_progstatus_lifecycle() {
+  local case_dir rc got working done_seq
+  case_dir=$(make_case progstatus-lifecycle)
+  write_meta "$case_dir" local-only strike
+  wt_commit "$case_dir" "fix the thing"
+  add_fork_with_pushed_branch "$case_dir"
+
+  set +e
+  got=$(run_teardown_pty "$case_dir")
+  rc=$?
+  set -e
+
+  expect_code 0 "$rc" "progstatus: a landed teardown should still succeed"
+  working=$'\033]7501;state=working:id=task-x1:app=sq-teardown:msg=dGVhcmluZyBkb3duIHRhc2steDE=\033\\'
+  done_seq=$'\033]7501;state=done:id=task-x1:app=sq-teardown:msg=dGVhcmRvd24gdGFzay14MSBjb21wbGV0ZQ==\033\\'
+  [ "$got" = "$working$done_seq" ] \
+    || fail "progstatus: teardown did not report working then exactly one done state: [$got]"
+  pass "teardown reports working then one done state on a real terminal"
 }
 
 test_teardown_prompts_tasks_axi_done_when_compatible() {
@@ -2868,3 +2921,4 @@ test_process_exit_during_identity_lookup_does_not_refuse
 test_teardown_preserves_exec_sidecar_for_recover_all
 test_teardown_preserves_both_exec_sidecars_for_recover_all
 test_run_abort_precedes_process_reap_precedes_worktree_removal
+test_teardown_reports_progstatus_lifecycle

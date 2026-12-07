@@ -205,12 +205,41 @@ SUB_HOME_MARKER=".sq-xo-home"
 . "$SCRIPT_DIR/sq-drill-run-lib.sh"
 # shellcheck source=bin/sq-durable-custody.sh
 . "$SCRIPT_DIR/sq-durable-custody.sh"
+# shellcheck source=bin/sq-progstatus-lib.sh
+. "$SCRIPT_DIR/sq-progstatus-lib.sh"
 if [ "$#" -lt 1 ] || ! fm_task_id_path_safe "$1"; then
   echo "error: invalid teardown request" >&2
   exit 2
 fi
 ID=$1
 FORCE=${2:-}
+
+# TUIOS knows the state of the agent panes it runs but nothing about this
+# teardown, so the pane's program status record reports it: `working` once when
+# the teardown starts, then exactly one terminal state, and never per inner step.
+# One EXIT trap covers every success and refusal path, so no exit can be missed;
+# it also owns the herdr presentation-lock release that used to be its own trap,
+# keeping a single terminal report over the same locks. Reporting is silent on
+# failure, so it never changes a teardown outcome or exit code.
+TEARDOWN_TERMINAL_REPORTED=0
+teardown_finish() {  # <exit code>
+  local rc=$1
+  set +eu
+  if declare -F teardown_release_herdr_locks >/dev/null 2>&1; then
+    teardown_release_herdr_locks || true
+  fi
+  if [ "$TEARDOWN_TERMINAL_REPORTED" -eq 0 ]; then
+    TEARDOWN_TERMINAL_REPORTED=1
+    if [ "$rc" -eq 0 ]; then
+      fm_progstatus 'done' sq-teardown "teardown $ID complete" --id "$ID"
+    else
+      fm_progstatus error sq-teardown "teardown $ID failed (exit $rc)" --id "$ID"
+    fi
+  fi
+  exit "$rc"
+}
+trap 'teardown_finish "$?"' EXIT
+fm_progstatus working sq-teardown "tearing down $ID" --id "$ID"
 # Conditioned cleanup: a durable mission's records, endpoint and copy go only
 # once the durable core confirms it is terminal with every effect reconciled.
 # --force never bypasses this; discarding a durable mission's work first needs
@@ -1930,7 +1959,6 @@ $session	$lock_path"
       else
         TEARDOWN_HERDR_LOCK_RECORDS="$session	$lock_path"
       fi
-      trap teardown_release_herdr_locks EXIT
       return 0
     fi
     sleep 0.1

@@ -34,6 +34,8 @@ TEARDOWN_BIN="${SQUAD_TEARDOWN_BIN:-$SCRIPT_DIR/sq-teardown.sh}"
 . "$SCRIPT_DIR/sq-pr-lib.sh"
 # shellcheck source=bin/sq-durable-custody.sh
 . "$SCRIPT_DIR/sq-durable-custody.sh"
+# shellcheck source=bin/sq-progstatus-lib.sh
+. "$SCRIPT_DIR/sq-progstatus-lib.sh"
 
 if [ "$#" -lt 2 ]; then
   echo "error: invalid PR merge request" >&2
@@ -56,6 +58,28 @@ PR_OWNER=$SQUAD_PR_OWNER
 PR_REPO=$SQUAD_PR_REPO
 PR_NUMBER=$SQUAD_PR_NUMBER
 shift 2
+
+# TUIOS knows the state of the agent panes it runs but nothing about this merge,
+# so the pane's program status record reports it: `working` once when the merge
+# attempt starts, then exactly one terminal state, and never per inner step. One
+# EXIT trap covers every success and refusal path, and reporting is silent on
+# failure, so it never changes a merge outcome or exit code.
+PROGSTATUS_TERMINAL_REPORTED=0
+pr_merge_finish() {  # <exit code>
+  local rc=$1
+  set +eu
+  if [ "$PROGSTATUS_TERMINAL_REPORTED" -eq 0 ]; then
+    PROGSTATUS_TERMINAL_REPORTED=1
+    if [ "$rc" -eq 0 ]; then
+      fm_progstatus 'done' sq-pr-merge "PR #$PR_NUMBER merged" --id "$ID"
+    else
+      fm_progstatus error sq-pr-merge "PR #$PR_NUMBER merge failed (exit $rc)" --id "$ID"
+    fi
+  fi
+  exit "$rc"
+}
+trap 'pr_merge_finish "$?"' EXIT
+fm_progstatus working sq-pr-merge "merging PR #$PR_NUMBER" --id "$ID"
 [ "${1:-}" = "--" ] && shift
 
 caller_has_merge_method() {
