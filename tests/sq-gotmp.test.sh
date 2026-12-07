@@ -69,6 +69,8 @@ make_fake_root() {
   ln -s "$ROOT/bin/sq-pr-lib.sh" "$fake/bin/sq-pr-lib.sh"
   # sq-durable-custody.sh: teardown and sq-pr-lib.sh consult durable custody first.
   ln -s "$ROOT/bin/sq-durable-custody.sh" "$fake/bin/sq-durable-custody.sh"
+  # sq-progstatus-lib.sh: teardown reports its own lifecycle to TUIOS through it.
+  ln -s "$ROOT/bin/sq-progstatus-lib.sh" "$fake/bin/sq-progstatus-lib.sh"
   ln -s "$ROOT/bin/sq-xo-registry-lib.sh" "$fake/bin/sq-xo-registry-lib.sh"
   # sq-stand-to-lib.sh: teardown sources it for serialized XO lifecycle locks.
   ln -s "$ROOT/bin/sq-stand-to-lib.sh" "$fake/bin/sq-stand-to-lib.sh"
@@ -146,6 +148,8 @@ test_teardown_skips_gracefully_without_tasktmp() {
   ln -s "$ROOT/bin/sq-pr-lib.sh" "$fake/bin/sq-pr-lib.sh"
   # sq-durable-custody.sh: teardown and sq-pr-lib.sh consult durable custody first.
   ln -s "$ROOT/bin/sq-durable-custody.sh" "$fake/bin/sq-durable-custody.sh"
+  # sq-progstatus-lib.sh: teardown reports its own lifecycle to TUIOS through it.
+  ln -s "$ROOT/bin/sq-progstatus-lib.sh" "$fake/bin/sq-progstatus-lib.sh"
   ln -s "$ROOT/bin/sq-xo-registry-lib.sh" "$fake/bin/sq-xo-registry-lib.sh"
   ln -s "$ROOT/bin/sq-stand-to-lib.sh" "$fake/bin/sq-stand-to-lib.sh"
   ln -s "$ROOT/bin/sq-classify-lib.sh" "$fake/bin/sq-classify-lib.sh"
