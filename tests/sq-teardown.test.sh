@@ -649,6 +649,50 @@ test_teardown_reports_progstatus_lifecycle() {
   pass "teardown reports working then one done state on a real terminal"
 }
 
+# SIGTERM mid-teardown leaves the EXIT trap with a zero status even though the
+# work never finished, so the terminal report must still be an error. The git
+# mock signals the teardown process itself, which is the shape of a Ctrl-C or a
+# supervisor's SIGTERM arriving while a foreground command runs.
+add_git_signals_teardown() {  # <case-dir>
+  local case_dir=$1
+  cat > "$case_dir/fakebin/git" <<'SH'
+#!/usr/bin/env bash
+real=${REAL_GIT_FOR_TEST:?}
+pid=$PPID
+for _ in 1 2 3 4 5; do
+  case "$(ps -o args= -p "$pid" 2>/dev/null || true)" in
+    *sq-teardown.sh*) kill -TERM "$pid"; break ;;
+  esac
+  pid=$(ps -o ppid= -p "$pid" 2>/dev/null | tr -d ' ')
+  [ -n "$pid" ] || break
+done
+sleep 1
+exec "$real" "$@"
+SH
+  chmod +x "$case_dir/fakebin/git"
+}
+
+test_teardown_interrupted_reports_error_never_done() {
+  local case_dir rc got working error_seq
+  case_dir=$(make_case progstatus-interrupted)
+  write_meta "$case_dir" local-only strike
+  wt_commit "$case_dir" "fix the thing"
+  add_fork_with_pushed_branch "$case_dir"
+  add_git_signals_teardown "$case_dir"
+
+  set +e
+  got=$(run_teardown_pty "$case_dir")
+  rc=$?
+  set -e
+
+  [ "$rc" -eq 143 ] || fail "progstatus: an interrupted teardown changed its exit code: got $rc want 143"
+  working=$'\033]7501;state=working:id=task-x1:app=sq-teardown:msg=dGVhcmluZyBkb3duIHRhc2steDE=\033\\'
+  error_seq=$'\033]7501;state=error:id=task-x1:app=sq-teardown:msg=dGVhcmRvd24gdGFzay14MSBpbnRlcnJ1cHRlZA==\033\\'
+  [ "$got" = "$working$error_seq" ] \
+    || fail "progstatus: an interrupted teardown must report working then one error, never done: [$got]"
+  pass "teardown reports error, never done, when it is interrupted"
+}
+
 test_teardown_prompts_tasks_axi_done_when_compatible() {
   local case_dir out
   case_dir=$(make_case sq-tasks-reminder)
@@ -2922,3 +2966,4 @@ test_teardown_preserves_exec_sidecar_for_recover_all
 test_teardown_preserves_both_exec_sidecars_for_recover_all
 test_run_abort_precedes_process_reap_precedes_worktree_removal
 test_teardown_reports_progstatus_lifecycle
+test_teardown_interrupted_reports_error_never_done

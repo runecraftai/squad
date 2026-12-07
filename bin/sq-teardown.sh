@@ -221,7 +221,11 @@ FORCE=${2:-}
 # it also owns the herdr presentation-lock release that used to be its own trap,
 # keeping a single terminal report over the same locks. Reporting is silent on
 # failure, so it never changes a teardown outcome or exit code.
+# A teardown the shell never finished - interrupted by a signal, for example -
+# exits the trap zero without having completed, so completion is recorded
+# explicitly and such a run reports error, never done.
 TEARDOWN_TERMINAL_REPORTED=0
+TEARDOWN_COMPLETED=0
 teardown_finish() {  # <exit code>
   local rc=$1
   set +eu
@@ -230,10 +234,12 @@ teardown_finish() {  # <exit code>
   fi
   if [ "$TEARDOWN_TERMINAL_REPORTED" -eq 0 ]; then
     TEARDOWN_TERMINAL_REPORTED=1
-    if [ "$rc" -eq 0 ]; then
+    if [ "$rc" -ne 0 ]; then
+      fm_progstatus error sq-teardown "teardown $ID failed (exit $rc)" --id "$ID"
+    elif [ "$TEARDOWN_COMPLETED" -eq 1 ]; then
       fm_progstatus 'done' sq-teardown "teardown $ID complete" --id "$ID"
     else
-      fm_progstatus error sq-teardown "teardown $ID failed (exit $rc)" --id "$ID"
+      fm_progstatus error sq-teardown "teardown $ID interrupted" --id "$ID"
     fi
   fi
   exit "$rc"
@@ -497,6 +503,7 @@ remote_XO_teardown_locked() {
 }
 
 if remote_XO_teardown_locked; then
+  TEARDOWN_COMPLETED=1
   exit 0
 else
   remote_teardown_rc=$?
@@ -2440,3 +2447,4 @@ if [ "$KIND" != recon ] && [ "$KIND" != xo ] && [ "$MODE" != local-only ]; then
 fi
 echo "teardown $ID complete (window $T, worktree $WT)"
 backlog_refresh_reminder
+TEARDOWN_COMPLETED=1

@@ -20,6 +20,7 @@
 #   (h) with no writable /dev/tty the helper is silent
 #   (i) sq-teardown.sh reports working then one terminal state, exit preserved
 #   (j) sq-pr-merge.sh reports working then one terminal state, exit preserved
+#   (k) a run killed by SIGTERM reports error, never done, exit code preserved
 set -u
 
 # shellcheck source=tests/lib.sh
@@ -357,5 +358,51 @@ EXPECTED="${OSC}state=working:id=task-x1:app=sq-pr-merge:msg=bWVyZ2luZyBQUiAjNw=
 EXPECTED+="${OSC}state=done:id=task-x1:app=sq-pr-merge:msg=UFIgIzcgbWVyZ2Vk${ST}"
 [ "$GOT" = "$EXPECTED" ] || fail "a confirmed merge did not report working then exactly one done: [$GOT]"
 pass "a confirmed merge reports working then one done state"
+
+# --- (k) an interrupted run never reports done ------------------------------
+
+# SIGTERM mid-operation leaves the EXIT trap with a zero status even though the
+# work never finished, so the terminal report must still be an error. The merge
+# mock signals the merge process itself, which is exactly the shape of a Ctrl-C
+# or a supervisor's SIGTERM arriving while a foreground command runs.
+CASE="$TMP_ROOT/merge-interrupted"
+mkdir -p "$CASE/state" "$CASE/data" "$CASE/fakebin"
+: > "$CASE/data/backlog.md"
+printf 'window=sq-task-x1\nworktree=%s/wt\nproject=%s/project\nkind=strike\nmode=drill\npr_head=1313131313131313131313131313131313131313\n' \
+  "$CASE" "$CASE" > "$CASE/state/task-x1.meta"
+cat > "$CASE/fakebin/sq-gh" <<'SH'
+#!/usr/bin/env bash
+printf 'merged:\n  status: landed\n'
+pid=$PPID
+for _ in 1 2 3 4 5; do
+  case "$(ps -o args= -p "$pid" 2>/dev/null || true)" in
+    *sq-pr-merge.sh*) kill -TERM "$pid"; break ;;
+  esac
+  pid=$(ps -o ppid= -p "$pid" 2>/dev/null | tr -d ' ')
+  [ -n "$pid" ] || break
+done
+sleep 1
+exit 0
+SH
+cat > "$CASE/fakebin/gh" <<'SH'
+#!/usr/bin/env bash
+exit 0
+SH
+cat > "$CASE/fakebin/sq-teardown" <<'SH'
+#!/usr/bin/env bash
+exit 0
+SH
+chmod +x "$CASE/fakebin/sq-gh" "$CASE/fakebin/gh" "$CASE/fakebin/sq-teardown"
+DRIVER="$CASE/driver.sh"
+OUT="$CASE/out.txt"
+ERR="$CASE/err.txt"
+write_merge_driver "$DRIVER" "$CASE" "$OUT" "$ERR"
+GOT=$(run_pty bash "$DRIVER" task-x1 https://github.com/o/r/pull/7)
+RC=$?
+[ "$RC" -eq 143 ] || fail "an interrupted merge changed the exit code: got $RC want 143"
+EXPECTED="${OSC}state=working:id=task-x1:app=sq-pr-merge:msg=bWVyZ2luZyBQUiAjNw==${ST}"
+EXPECTED+="${OSC}state=error:id=task-x1:app=sq-pr-merge:msg=UFIgIzcgbWVyZ2UgaW50ZXJydXB0ZWQ=${ST}"
+[ "$GOT" = "$EXPECTED" ] || fail "an interrupted merge did not report working then exactly one error: [$GOT]"
+pass "an interrupted merge reports error, never done, and keeps its exit code"
 
 echo "# sq-progstatus.test.sh: all assertions passed"

@@ -64,16 +64,22 @@ shift 2
 # attempt starts, then exactly one terminal state, and never per inner step. One
 # EXIT trap covers every success and refusal path, and reporting is silent on
 # failure, so it never changes a merge outcome or exit code.
+# A merge the shell never finished - interrupted by a signal, for example - exits
+# the trap zero without having completed, so completion is recorded explicitly and
+# such a run reports error, never done.
 PROGSTATUS_TERMINAL_REPORTED=0
+PR_MERGE_COMPLETED=0
 pr_merge_finish() {  # <exit code>
   local rc=$1
   set +eu
   if [ "$PROGSTATUS_TERMINAL_REPORTED" -eq 0 ]; then
     PROGSTATUS_TERMINAL_REPORTED=1
-    if [ "$rc" -eq 0 ]; then
+    if [ "$rc" -ne 0 ]; then
+      fm_progstatus error sq-pr-merge "PR #$PR_NUMBER merge failed (exit $rc)" --id "$ID"
+    elif [ "$PR_MERGE_COMPLETED" -eq 1 ]; then
       fm_progstatus 'done' sq-pr-merge "PR #$PR_NUMBER merged" --id "$ID"
     else
-      fm_progstatus error sq-pr-merge "PR #$PR_NUMBER merge failed (exit $rc)" --id "$ID"
+      fm_progstatus error sq-pr-merge "PR #$PR_NUMBER merge interrupted" --id "$ID"
     fi
   fi
   exit "$rc"
@@ -174,3 +180,4 @@ grep -qxF "pr=$URL" "$META" || {
 if ! SQUAD_BASE="$SQUAD_BASE" SQUAD_STATE_OVERRIDE="$STATE" "$TEARDOWN_BIN" "$ID"; then
   echo "warning: task $ID: the PR merge landed but teardown refused; the landing stands, so rerun bin/sq-teardown.sh $ID once the refusal is resolved" >&2
 fi
+PR_MERGE_COMPLETED=1
