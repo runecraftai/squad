@@ -12,7 +12,7 @@
 # Matrix:
 #   (a) working, done and error emit the exact protocol bytes
 #   (b) --kind and --id are placed where the reference emitter places them
-#   (c) nothing reaches stdout or stderr in any case
+#   (c) nothing reaches stdout or stderr in any case, even on a bare PATH
 #   (d) outside TUIOS (no TUIOS_SESSION) nothing is written at all
 #   (e) a report over a protocol limit is dropped whole, never truncated
 #   (f) a value the protocol refuses drops the whole report
@@ -45,6 +45,15 @@ run_pty() {
   else
     return 127
   fi
+}
+
+# run_without_tty <command...>: run one command in a session of its own, so it
+# has no controlling terminal and cannot open /dev/tty at all. Prints what the
+# terminal received. Returns 127 where the platform has no way to start a new
+# session (macOS ships no setsid); the no-terminal case is then not exercisable.
+run_without_tty() {
+  command -v setsid >/dev/null 2>&1 || return 127
+  run_pty setsid -w "$@"
 }
 
 # write_driver <path>: start a caller script that exercises the helper.
@@ -118,6 +127,28 @@ RC=$?
 [ "$(cat "$OUT")" = "caller line" ] || fail "the helper wrote to the caller's stdout: [$(cat "$OUT")]"
 [ -s "$ERR" ] && fail "the helper wrote to the caller's stderr: [$(cat "$ERR")]"
 pass "stdout, stderr and the caller's exit code are untouched under set -eu"
+
+# A bare PATH is where the pipeline's own tools are missing, so their absence
+# must not leak a shell diagnostic onto the caller's stderr.
+D="$TMP_ROOT/bare-path"
+mkdir -p "$D"
+DRIVER="$D/driver.sh"
+OUT="$D/out.txt"
+ERR="$D/err.txt"
+write_driver "$DRIVER"
+cat >> "$DRIVER" <<DRIVER
+exec >"$OUT" 2>"$ERR"
+set -euo pipefail
+export TUIOS_SESSION=squad
+export PATH=/nonexistent
+fm_progstatus working build 'Compiling'
+printf 'caller line\n'
+DRIVER
+GOT=$(run_pty bash "$DRIVER") || fail "the helper failed a caller whose PATH lacks base64 and tr"
+[ -z "$GOT" ] || fail "a report was emitted without base64 and tr: [$GOT]"
+[ "$(cat "$OUT")" = "caller line" ] || fail "the helper wrote to stdout on a bare PATH: [$(cat "$OUT")]"
+[ -s "$ERR" ] && fail "a missing base64 or tr leaked a diagnostic to stderr: [$(cat "$ERR")]"
+pass "a PATH without base64 or tr drops the report silently"
 
 # --- (d) outside TUIOS ------------------------------------------------------
 
@@ -194,10 +225,17 @@ export TUIOS_SESSION=squad
 fm_progstatus working build 'Compiling'
 printf 'caller line\n'
 DRIVER
-bash "$DRIVER" || fail "the helper failed a caller that has no terminal"
-[ "$(cat "$OUT")" = "caller line" ] || fail "the helper wrote to stdout without a terminal: [$(cat "$OUT")]"
-[ -s "$ERR" ] && fail "the helper wrote to stderr without a terminal: [$(cat "$ERR")]"
-pass "with no writable /dev/tty the helper is silent and the caller still succeeds"
+GOT=$(run_without_tty bash "$DRIVER")
+RC=$?
+if [ "$RC" -eq 127 ]; then
+  pass "no setsid on this platform, so the no-writable /dev/tty case is skipped"
+else
+  [ "$RC" -eq 0 ] || fail "the helper failed a caller that has no terminal (exit $RC)"
+  [ -z "$GOT" ] || fail "the helper wrote to a terminal it cannot open: [$GOT]"
+  [ "$(cat "$OUT")" = "caller line" ] || fail "the helper wrote to stdout without a terminal: [$(cat "$OUT")]"
+  [ -s "$ERR" ] && fail "the helper wrote to stderr without a terminal: [$(cat "$ERR")]"
+  pass "with no writable /dev/tty the helper is silent and the caller still succeeds"
+fi
 
 # --- (i) sq-teardown.sh terminal reports ------------------------------------
 

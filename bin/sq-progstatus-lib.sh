@@ -108,8 +108,10 @@ fm_progstatus() {
 
   [ "${#msg}" -le 2048 ] || return 0
 
+  # The group's stderr covers the missing-command diagnostic of base64 and tr
+  # as well as their own errors, so a caller with a bare PATH stays silent.
   local msg_b64
-  msg_b64=$(printf '%s' "$msg" | base64 2>/dev/null | tr -d '\n') || return 0
+  msg_b64=$( { printf '%s' "$msg" | base64 | tr -d '\n'; } 2>/dev/null ) || return 0
   [ -n "$msg_b64" ] || return 0
 
   local seq
